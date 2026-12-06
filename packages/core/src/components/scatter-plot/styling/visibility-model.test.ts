@@ -4,6 +4,7 @@ import { NA_VALUE } from '@protspace/utils';
 import type { VisibilityInputs, VisibilityModel } from './visibility-model';
 import { computeVisibilityModel } from './visibility-model';
 import { seededRandom } from '../../../test-support/seeded-random';
+import { buildIdTable, rememberIdTable } from '../../../utils/id-table';
 
 /**
  * Unit contract for the pure visibility model.
@@ -843,6 +844,35 @@ describe('computeVisibilityModel', () => {
         expect(computeVisibilityModel(baseInputs({ data }), model).idsUniqueIfIndexed()).toBe(want);
       }
       expect(computeVisibilityModel(baseInputs()).idsUniqueIfIndexed()).toBeNull();
+    });
+
+    it('looks ids up in the index the loader built for them instead of building one', () => {
+      const indexed = makeData(values, Int32Array.of(0, 1, 2));
+      rememberIdTable(indexed.protein_ids, buildIdTable(indexed.protein_ids)!);
+      const model = computeVisibilityModel(baseInputs({ data: indexed }));
+      expect(model.idsUniqueIfIndexed()).toBe(true);
+      // An id repeated in place afterwards shows the loader's index is the one in use:
+      // one built now would see the repeat.
+      indexed.protein_ids[2] = 'p0';
+      const marked = computeVisibilityModel(
+        baseInputs({ data: indexed, selectedProteinIds: ['p0'] }),
+        model,
+      );
+      expect(Array.from(marked.markedSlots(indexed.protein_ids, null, 3))).toEqual([1, 0, 0]);
+      expect(marked.idsUnique()).toBe(true);
+    });
+
+    it('marks the same points with the loader index as with its own', () => {
+      const select = (fromLoader: boolean) => {
+        const data = makeData(values, Int32Array.of(0, 1, 2, 0, 1));
+        if (fromLoader) rememberIdTable(data.protein_ids, buildIdTable(data.protein_ids)!);
+        const model = computeVisibilityModel(
+          baseInputs({ data, selectedProteinIds: ['p1', 'p4'], highlightedProteinIds: ['p0'] }),
+        );
+        return Array.from(model.markedSlots(data.protein_ids, Int32Array.of(4, 3, 2, 1, 0), 5));
+      };
+      expect(select(true)).toEqual(select(false));
+      expect(select(true)).toEqual([1, 0, 0, 1, 1]);
     });
 
     it('finds ids that share hash slots, and none it does not hold', () => {

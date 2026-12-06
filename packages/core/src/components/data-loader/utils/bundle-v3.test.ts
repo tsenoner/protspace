@@ -16,7 +16,8 @@ import {
 } from '@protspace/utils';
 import { decodeParquetBundle, decodeParquetBundleWithRowCap } from './bundle';
 import { extractRowsFromParquetBundle } from '../legacy/bundle';
-import { findRepeatedId, readV3Bundle } from './bundle-v3';
+import { indexProteinIds, readV3Bundle } from './bundle-v3';
+import { buildIdTable } from '../../../utils/id-table';
 import { splitBundleParts } from './bundle-parts';
 import { MAX_DRAWABLE_POINTS } from '../../scatter-plot/webgl/renderer/device-limits';
 import { collectTransferables } from '../decode-transferables';
@@ -965,6 +966,11 @@ describe('parquetbundle format v3', () => {
       expect((await decodeParquetBundle(v3Bundle())).formatVersion).toBe(3);
     });
 
+    it('hands over the protein id index it built while checking the ids', async () => {
+      const { data, proteinIdTable } = await decodeParquetBundle(v3Bundle());
+      expect(proteinIdTable).toEqual(buildIdTable(data.protein_ids));
+    });
+
     it('rejects six parts whose part 1 carries only the cell-grammar key', async () => {
       // What a build from before the two keys were split wrote: the grammar key saying 3.
       // It is not a container version, and the legacy reader must not get the codes either.
@@ -1070,7 +1076,9 @@ describe('parquetbundle format v3', () => {
   });
 });
 
-describe('findRepeatedId', () => {
+describe('indexProteinIds', () => {
+  const repeatedId = (ids: readonly string[], probesPerId?: number) =>
+    indexProteinIds(ids, probesPerId).repeated;
   /** The first id, in row order, that an earlier row already had: what a `Set` scan finds. */
   const reference = (ids: readonly string[]) => {
     const seen = new Set<string>();
@@ -1090,13 +1098,13 @@ describe('findRepeatedId', () => {
     });
   };
 
-  it('clears ids in ascending order with no repeat', () => {
-    expect(findRepeatedId(['A1', 'A2', 'B1', 'B10', 'B2'])).toBeNull();
-    expect(findRepeatedId([])).toBeNull();
+  it('clears ids with no repeat', () => {
+    expect(repeatedId(['A1', 'A2', 'B1', 'B10', 'B2'])).toBeNull();
+    expect(repeatedId([])).toBeNull();
   });
 
   it('finds a repeat right after an ascending run', () => {
-    expect(findRepeatedId(['A1', 'A2', 'A2', 'A3'])).toBe('A2');
+    expect(repeatedId(['A1', 'A2', 'A2', 'A3'])).toBe('A2');
   });
 
   // A full-period generator never repeats within 2^32 draws, so that pool is repeat-free.
@@ -1108,13 +1116,21 @@ describe('findRepeatedId', () => {
     for (let seed = 1; seed <= 5; seed++) {
       const ids = draws(count, pool, seed);
       expect(reference(ids) !== null).toBe(repeats);
-      expect(findRepeatedId(ids)).toBe(reference(ids));
+      expect(repeatedId(ids)).toBe(reference(ids));
     }
   });
 
-  it('falls back to a Set when the hash probes run long, with the same answer', () => {
+  it('builds the very table buildIdTable builds, or none on a repeat', () => {
+    // P165zx and P1dpcd share their whole 32-bit hash.
+    for (const ids of [draws(5_000, 2 ** 32, 3), ['P165zx', 'P1dpcd', 'P0'], []]) {
+      expect(indexProteinIds(ids).table).toEqual(buildIdTable(ids));
+    }
+    expect(indexProteinIds(['A1', 'A2', 'A1']).table).toBeNull();
+  });
+
+  it('falls back to a Set when the hash probes run long, with the same answer and no table', () => {
     for (const ids of [draws(3_000, 2 ** 32, 7), draws(3_000, 5_000, 7)]) {
-      expect(findRepeatedId(ids, 0)).toBe(reference(ids));
+      expect(indexProteinIds(ids, 0)).toEqual({ table: null, repeated: reference(ids) });
     }
   });
 });

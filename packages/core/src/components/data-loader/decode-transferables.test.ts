@@ -83,6 +83,14 @@ describe('collectTransferables', () => {
     ]);
   });
 
+  it('moves the protein id index along with the data', () => {
+    const { data } = csrDataset();
+    const table = new Int32Array(4);
+    const transfer = collectTransferables(data, table);
+    expect(transfer).toContain(table.buffer);
+    expect(transfer).toHaveLength(9);
+  });
+
   it('leaves a v1/v2 dataset with only its projection and Int32Array buffers', () => {
     const data: VisualizationData = {
       protein_ids: ['P1'],

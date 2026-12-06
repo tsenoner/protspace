@@ -46,6 +46,7 @@ import {
   isSparseMultiValueAnnotationData,
   toInternalValue,
 } from '@protspace/utils';
+import { buildIdTable, findId, rememberedIdTable } from '../../../utils/id-table';
 
 export interface VisibilityInputs {
   /** MATERIALIZED, un-query-filtered display data (keeps global indices). */
@@ -106,8 +107,9 @@ export interface VisibilityModel {
   /**
    * Whether every protein id occurs once, read off the protein id index. Builds
    * the index now if not yet (an O(N) pass, once per dataset; the first mark
-   * builds it anyway), e.g. while idle after a load. Models computed from this
-   * one over the same ids keep it. False without data.
+   * builds it anyway), e.g. while idle after a load; ids the loader indexed
+   * (`rememberIdTable`) come with theirs. Models computed from this one over the
+   * same ids keep it. False without data.
    */
   idsUnique(): boolean;
   /** `idsUnique()` once the protein id index is built, else null: never builds it. */
@@ -300,51 +302,23 @@ interface MaskCache {
 }
 
 /**
- * Each protein's index in `proteinIds`: an open-addressing table over the ids'
- * FNV-1a hashes, at most 2/3 full, holding `index + 1` per slot (0 is empty).
- * 4 MB at 573K proteins, where a `Map` held 14 MB of heap. `table` is built on
- * first use (`idTable`), and null when an id repeats.
+ * Each protein's index in `proteinIds` (`utils/id-table.ts`). `table` is the one the
+ * loader built for these ids (`rememberIdTable`), else built on first use (`idTable`);
+ * null when an id repeats.
  */
 interface IdIndex {
   proteinIds: readonly string[];
   table?: Int32Array | null;
 }
 
-function hashId(id: string): number {
-  let h = 0x811c9dc5;
-  for (let k = 0; k < id.length; k++) h = Math.imul(h ^ id.charCodeAt(k), 0x01000193);
-  return h;
-}
-
-function buildIdTable(proteinIds: readonly string[]): Int32Array | null {
-  let size = 1;
-  while (size < proteinIds.length * 1.5) size *= 2;
-  const table = new Int32Array(size);
-  for (let i = 0; i < proteinIds.length; i++) {
-    const id = proteinIds[i];
-    let slot = hashId(id) & (size - 1);
-    for (let at = table[slot]; at !== 0; at = table[slot]) {
-      if (proteinIds[at - 1] === id) return null;
-      slot = (slot + 1) & (size - 1);
-    }
-    table[slot] = i + 1;
-  }
-  return table;
+function newIdIndex(proteinIds: readonly string[]): IdIndex {
+  const table = rememberedIdTable(proteinIds);
+  return table ? { proteinIds, table } : { proteinIds };
 }
 
 function idTable(index: IdIndex): Int32Array | null {
   if (index.table === undefined) index.table = buildIdTable(index.proteinIds);
   return index.table;
-}
-
-/** The index of `id` in the `proteinIds` that `table` was built over, or -1. */
-function findId(table: Int32Array, proteinIds: readonly string[], id: string): number {
-  let slot = hashId(id) & (table.length - 1);
-  for (let at = table[slot]; at !== 0; at = table[slot]) {
-    if (proteinIds[at - 1] === id) return at - 1;
-    slot = (slot + 1) & (table.length - 1);
-  }
-  return -1;
 }
 
 function sameIds(a: readonly string[], b: readonly string[]): boolean {
@@ -450,7 +424,7 @@ export function computeVisibilityModel(
   const proteinIds = data?.protein_ids ?? null;
   const prevIndex = prevCache?.idIndex ?? null;
   const idIndex: IdIndex | null =
-    prevIndex?.proteinIds === proteinIds ? prevIndex : proteinIds ? { proteinIds } : null;
+    prevIndex?.proteinIds === proteinIds ? prevIndex : proteinIds ? newIdIndex(proteinIds) : null;
 
   // The selected and highlighted proteins by index into `proteinIds`, so a point
   // costs a byte read rather than set lookups.

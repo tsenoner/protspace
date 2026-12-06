@@ -1,6 +1,7 @@
 import { rememberDatasetHash } from '@protspace/utils';
 import DecodeWorker from './decode.worker?worker&inline';
 import { decodeParquetBundle, type DecodedParquetBundle } from './utils/bundle';
+import { rememberIdTable } from '../../utils/id-table';
 
 /** What decode.worker.ts posts back: the decoded bundle and its dataset hashes, or the error. */
 type WorkerDecodeMessage =
@@ -17,6 +18,16 @@ class BundleRejectedError extends Error {}
  * bundle the worker refuses (malformed, over a limit) is not decoded again.
  */
 export async function decodeBundle(
+  bytes: ArrayBuffer,
+  reread: () => Promise<ArrayBuffer>,
+): Promise<DecodedParquetBundle> {
+  const decoded = await decodeAnywhere(bytes, reread);
+  // The reader indexed the ids, so the scatter plot looks them up instead of indexing them.
+  if (decoded.proteinIdTable) rememberIdTable(decoded.data.protein_ids, decoded.proteinIdTable);
+  return decoded;
+}
+
+async function decodeAnywhere(
   bytes: ArrayBuffer,
   reread: () => Promise<ArrayBuffer>,
 ): Promise<DecodedParquetBundle> {
