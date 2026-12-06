@@ -93,55 +93,131 @@ function formatFNV1a64(state: Fnv1a64State): string {
 }
 
 /**
- * Hashes `values.join(separator)` (or the values at `order`, in that order) without
- * building that string: past about 48M protein ids it would exceed V8's maximum string
- * length.
+ * Bumped whenever the hash scheme changes, so hashes (and the storage keyed by them) of
+ * one scheme never alias another's. v2: the order-independent row-set hash below
+ * replaced sorting every protein id with `localeCompare` (13 s of a 21M-point load).
  */
-function appendJoinedFNV1a64(
-  state: Fnv1a64State,
-  values: readonly string[],
-  separator: string,
-  order?: readonly number[],
-): void {
-  const count = order ? order.length : values.length;
-  for (let i = 0; i < count; i++) {
-    if (i > 0) appendFNV1a64(state, separator);
-    appendFNV1a64(state, values[order ? order[i] : i]);
+const DATASET_HASH_VERSION = 'protspace-dataset-hash-v2\x04';
+
+/**
+ * Order-independent hash of a multiset of rows, in O(N) with no sort and no per-row
+ * allocation. Each row is hashed on its own into two 32-bit lanes (FNV-1a style with
+ * different primes, then a murmur3 finalizer), and the lanes are folded with commutative
+ * operations: a wrapping sum and an xor per lane, plus the row count. The sums keep
+ * duplicate rows from cancelling, which an xor alone would.
+ */
+interface RowSetHash {
+  count: number;
+  sumA: number;
+  sumB: number;
+  xorA: number;
+  xorB: number;
+}
+
+function createRowSetHash(): RowSetHash {
+  return { count: 0, sumA: 0, sumB: 0, xorA: 0, xorB: 0 };
+}
+
+// The running row hash. Module state rather than a returned pair, so hashing a row allocates nothing.
+let rowA = 0;
+let rowB = 0;
+
+function beginRow(): void {
+  rowA = 0x811c9dc5;
+  rowB = 0x9e3779b9;
+}
+
+function mixRowWord(word: number): void {
+  rowA = Math.imul(rowA ^ word, 0x01000193);
+  rowB = Math.imul(rowB ^ word, 0x5bd1e995);
+}
+
+function mixRowString(value: string): void {
+  let a = rowA;
+  let b = rowB;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x5bd1e995);
   }
+  // A char code is at most 0xffff, so this word marks the end of the string unambiguously.
+  rowA = Math.imul(a ^ 0x10000, 0x01000193);
+  rowB = Math.imul(b ^ 0x10000, 0x5bd1e995);
+}
+
+const numberScratch = new Float64Array(1);
+const numberWords = new Uint32Array(numberScratch.buffer);
+
+/** Missing (null or NaN) hashes as one value; -0 as 0, as `String(value)` did. */
+function mixRowNumber(value: number | null): void {
+  if (value == null || Number.isNaN(value)) {
+    mixRowWord(0x7ff80000);
+    mixRowWord(0x6e756c6c);
+    return;
+  }
+  numberScratch[0] = value === 0 ? 0 : value;
+  mixRowWord(numberWords[0]);
+  mixRowWord(numberWords[1]);
+}
+
+function fmix32(h: number): number {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return h ^ (h >>> 16);
+}
+
+function endRow(set: RowSetHash): void {
+  const a = fmix32(rowA);
+  const b = fmix32(rowB);
+  set.count += 1;
+  set.sumA = (set.sumA + a) | 0;
+  set.sumB = (set.sumB + b) | 0;
+  set.xorA ^= a;
+  set.xorB ^= b;
+}
+
+function formatRowSetHash(set: RowSetHash): string {
+  const hex = (value: number) => (value >>> 0).toString(16).padStart(8, '0');
+  return `${set.count}.${hex(set.sumA)}${hex(set.sumB)}${hex(set.xorA)}${hex(set.xorB)}`;
+}
+
+function hashProteinIdSet(proteinIds: readonly string[]): string {
+  const set = createRowSetHash();
+  for (let i = 0; i < proteinIds.length; i++) {
+    beginRow();
+    mixRowString(proteinIds[i]);
+    endRow(set);
+  }
+  return formatRowSetHash(set);
 }
 
 /**
- * Do not "optimize" this into a hoisted `new Intl.Collator()`. It is value-identical
- * (ECMA-402 defines bare `localeCompare` as `new Intl.Collator(undefined, undefined)
- * .compare(...)`), but V8 already caches the default collator and takes a fast path
- * for one-byte strings: measured on 573K SwissProt accessions the hoisted collator
- * sorts in 26 ms against 10 ms for `localeCompare`.
+ * Rows pair each value with its protein id, so the fingerprint follows the id-to-value
+ * mapping and not the row order. A column whose length differs from the ids pairs each
+ * value with its position instead.
  */
-function buildProteinIndexOrder(proteinIds: readonly string[]): number[] {
-  const order = Array.from({ length: proteinIds.length }, (_, index) => index);
-  order.sort((left, right) => proteinIds[left].localeCompare(proteinIds[right]) || left - right);
-  return order;
-}
-
 function buildNumericFingerprint(
   values: ArrayLike<number | null>,
-  proteinIndexOrder?: readonly number[],
+  proteinIds?: readonly string[],
 ): string {
   if (values.length === 0) {
     return '';
   }
 
-  const hash = createFNV1a64();
+  const set = createRowSetHash();
   let nonNullCount = 0;
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
 
-  for (let position = 0; position < values.length; position++) {
-    const value = values[proteinIndexOrder?.[position] ?? position];
-    // NaN is how a typed column spells missing; it hashes as the null it replaced.
-    const serialized = value == null || Number.isNaN(value) ? 'null' : String(value);
-    appendFNV1a64(hash, serialized);
-    appendFNV1a64(hash, '\x1f');
+  for (let index = 0; index < values.length; index++) {
+    const value = values[index];
+    beginRow();
+    if (proteinIds) mixRowString(proteinIds[index]);
+    else mixRowWord(index);
+    mixRowNumber(value);
+    endRow(set);
 
     if (value == null || !Number.isFinite(value)) {
       continue;
@@ -157,7 +233,7 @@ function buildNumericFingerprint(
     nonNullCount,
     nonNullCount > 0 ? min : 'none',
     nonNullCount > 0 ? max : 'none',
-    formatFNV1a64(hash),
+    formatRowSetHash(set),
   ].join('|');
 }
 
@@ -183,12 +259,11 @@ function buildNumericMetadataFingerprint(
   );
 }
 
-/** Appends the fingerprint `${sorted ids joined by \x00}\x02${annotations}\x02` to `state`. */
+/** Appends the fingerprint `${id set}\x02${annotations}\x02` to `state`. */
 function appendDatasetFingerprint(
   state: Fnv1a64State,
   data: DatasetHashInput,
   proteinIds: readonly string[],
-  proteinIndexOrder: readonly number[],
 ): void {
   const annotationFingerprint = Object.entries(data.annotations ?? {})
     .sort(([leftName], [rightName]) => leftName.localeCompare(rightName))
@@ -205,7 +280,7 @@ function appendDatasetFingerprint(
         numericValues.length > 0
           ? buildNumericFingerprint(
               numericValues,
-              proteinIds.length === numericValues.length ? proteinIndexOrder : undefined,
+              proteinIds.length === numericValues.length ? proteinIds : undefined,
             )
           : buildNumericMetadataFingerprint(annotation.numericMetadata);
 
@@ -219,27 +294,22 @@ function appendDatasetFingerprint(
     })
     .join('\x01');
 
-  appendJoinedFNV1a64(state, proteinIds, '\x00', proteinIndexOrder);
+  appendFNV1a64(state, hashProteinIdSet(proteinIds));
   appendFNV1a64(state, `\x02${annotationFingerprint}\x02`);
 }
 
-function buildPredictionFingerprint(
-  data: DatasetHashInput,
-  proteinIds: readonly string[],
-  proteinIndexOrder: readonly number[],
-): string {
+function buildPredictionFingerprint(data: DatasetHashInput, proteinIds: readonly string[]): string {
   return Object.entries(data.annotation_predicted ?? {})
     .sort(([leftName], [rightName]) => leftName.localeCompare(rightName))
     .map(([annotationName, cells]) => {
-      const hash = createFNV1a64();
-      let count = 0;
-      const appendCell = (cell: PredictedCell | null, proteinId: string): void => {
-        if (!cell) return;
-        count += 1;
-        appendFNV1a64(
-          hash,
+      const set = createRowSetHash();
+      for (let index = 0; index < cells.length; index++) {
+        const cell = cells[index];
+        if (!cell) continue;
+        beginRow();
+        mixRowString(
           [
-            proteinId,
+            index < proteinIds.length ? proteinIds[index] : '',
             getPredictedCellValues(cell).join('\x1d'),
             JSON.stringify(cell.scores ?? []),
             JSON.stringify(cell.evidence ?? []),
@@ -247,15 +317,9 @@ function buildPredictionFingerprint(
             cell.source,
           ].join('\x1f'),
         );
-        appendFNV1a64(hash, '\x1e');
-      };
-      for (let index = proteinIds.length; index < cells.length; index++) {
-        appendCell(cells[index], '');
+        endRow(set);
       }
-      for (const index of proteinIndexOrder) {
-        appendCell(cells[index] ?? null, proteinIds[index]);
-      }
-      return `${annotationName}::${count}::${formatFNV1a64(hash)}`;
+      return `${annotationName}::${set.count}::${formatRowSetHash(set)}`;
     })
     .join('\x01');
 }
@@ -269,11 +333,11 @@ interface DatasetHashes {
 /** Predictions stream in last, so the state before them is the hash without them. */
 function hashDataset(data: DatasetHashInput): DatasetHashes {
   const proteinIds = Array.isArray(data.protein_ids) ? data.protein_ids : [];
-  const proteinIndexOrder = buildProteinIndexOrder(proteinIds);
   const state = createFNV1a64();
-  appendDatasetFingerprint(state, data, proteinIds, proteinIndexOrder);
+  appendFNV1a64(state, DATASET_HASH_VERSION);
+  appendDatasetFingerprint(state, data, proteinIds);
   const legacyHash = formatFNV1a64(state);
-  appendFNV1a64(state, buildPredictionFingerprint(data, proteinIds, proteinIndexOrder));
+  appendFNV1a64(state, buildPredictionFingerprint(data, proteinIds));
   return { hash: formatFNV1a64(state), legacyHash };
 }
 
@@ -302,7 +366,8 @@ function datasetHashes(input: string[] | DatasetHashInput): DatasetHashes {
 
   if (Array.isArray(input)) {
     const state = createFNV1a64();
-    appendJoinedFNV1a64(state, [...input].sort(), '\x00');
+    appendFNV1a64(state, DATASET_HASH_VERSION);
+    appendFNV1a64(state, hashProteinIdSet(input));
     const hash = formatFNV1a64(state);
     return { hash, legacyHash: hash };
   }

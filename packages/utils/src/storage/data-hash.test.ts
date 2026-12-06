@@ -422,70 +422,58 @@ describe('generateDatasetHash', () => {
   });
 });
 
-/**
- * Hash values key localStorage for legend, control-bar and tooltip persistence, so
- * the lane-based FNV must reproduce the exact strings the BigInt implementation
- * produced, and the protein ordering must stay on `localeCompare`. These references
- * are verbatim copies of the original implementation.
- */
-function referenceFnv1a64(str: string): string {
-  let hash = 0xcbf29ce484222325n;
-  const fnvPrime = 0x100000001b3n;
-  const mask = 0xffffffffffffffffn;
-
-  for (let i = 0; i < str.length; i++) {
-    hash ^= BigInt(str.charCodeAt(i));
-    hash = (hash * fnvPrime) & mask;
-  }
-
-  return hash.toString(16).padStart(16, '0');
-}
-
-function referenceIdOnlyHash(proteinIds: readonly string[]): string {
-  const order = Array.from({ length: proteinIds.length }, (_, index) => index);
-  order.sort((left, right) => proteinIds[left].localeCompare(proteinIds[right]) || left - right);
-  return referenceFnv1a64(`${order.map((index) => proteinIds[index]).join('\x00')}\x02\x02`);
-}
-
 /** Deterministic LCG so a failure is reproducible from the seed alone. */
 function createRandom(seed: number): () => number {
   let state = seed >>> 0;
-  return () => (state = (state * 1103515245 + 12345) >>> 0) / 4294967296;
+  return () => (state = (Math.imul(state, 1103515245) + 12345) >>> 0) / 4294967296;
 }
 
-describe('generateDatasetHash value stability', () => {
-  it('matches the BigInt FNV-1a 64 reference on 10k random and adversarial strings', () => {
+function shuffled<T>(values: readonly T[], random: () => number): T[] {
+  const copy = [...values];
+  for (let index = copy.length - 1; index > 0; index--) {
+    const other = Math.floor(random() * (index + 1));
+    [copy[index], copy[other]] = [copy[other], copy[index]];
+  }
+  return copy;
+}
+
+describe('generateDatasetHash order-independent row-set hash', () => {
+  it('gives 10k random and adversarial single ids distinct, stable hashes', () => {
     const random = createRandom(0x5eed);
-    const corpus = [
+    const corpus = new Set([
       '',
       'a',
       '\x00',
-      '￿',
+      '\uffff',
       '\ud800', // lone high surrogate
       '\udfff', // lone low surrogate
-      '😀', // astral pair
+      '\u{1F600}', // astral pair
       'こんにちは',
       'P12345\x1fP67890',
       'x'.repeat(200_000),
-    ];
+    ]);
     for (let index = 0; index < 10_000; index++) {
       const length = Math.floor(random() * 40);
       let value = '';
       for (let position = 0; position < length; position++) {
         value += String.fromCharCode(Math.floor(random() * 0x10000));
       }
-      corpus.push(value);
+      corpus.add(value);
     }
 
-    // A single-element array joins to exactly that element, so this is the raw hash.
+    const hashes = new Set<string>();
     for (const value of corpus) {
-      expect(generateDatasetHash([value])).toBe(referenceFnv1a64(value));
+      const hash = generateDatasetHash([value]);
+      expect(hash).toMatch(/^[0-9a-f]{16}$/);
+      expect(generateDatasetHash([value])).toBe(hash);
+      hashes.add(hash);
     }
+    expect(hashes.size).toBe(corpus.size);
   });
 
-  it('matches the localeCompare reference ordering on collation-sensitive ids', () => {
+  it('ignores row order on collation-sensitive and random id sets', () => {
     const random = createRandom(0xc011a);
-    const alphabet = [...'abcXYZ0189-_.', 'é', 'ü', '漢', 'ß', ' ', '😀'];
+    const alphabet = [...'abcXYZ0189-_.', 'é', 'ü', '漢', 'ß', ' ', '\u{1F600}'];
     const corpora: string[][] = [
       ['a', 'A', 'B', 'b', 'ä', 'z', 'Z'],
       ['P1', 'p1', 'P10', 'P2', 'P-1', 'P_1', 'P.1'],
@@ -507,13 +495,67 @@ describe('generateDatasetHash value stability', () => {
     }
 
     for (const proteinIds of corpora) {
-      expect(generateDatasetHash({ protein_ids: proteinIds })).toBe(
-        referenceIdOnlyHash(proteinIds),
+      const hash = generateDatasetHash({ protein_ids: proteinIds });
+      expect(generateDatasetHash({ protein_ids: shuffled(proteinIds, random) })).toBe(hash);
+      expect(generateDatasetHash(shuffled(proteinIds, random))).toBe(
+        generateDatasetHash(proteinIds),
       );
     }
   });
 
-  it('keeps the stored values of a dataset with annotations, numeric data and predictions', () => {
+  it('ignores row order across ids, numeric data and predictions together', () => {
+    const random = createRandom(0xa11);
+    const size = 200;
+    const ids = Array.from({ length: size }, (_, index) => `A0A${index.toString(36)}`);
+    const lengths = ids.map((_, index) => (index % 7 === 0 ? NaN : index * 1.5));
+    const cells = ids.map((id, index) =>
+      index % 5 === 0 ? { value: `ec${index % 3}`, confidence: 0.5, source: id } : null,
+    );
+    const build = (order: number[]) => ({
+      protein_ids: order.map((index) => ids[index]),
+      annotations: { length: { kind: 'numeric' as const, values: [] } },
+      numeric_annotation_data: { length: new Float64Array(order.map((index) => lengths[index])) },
+      annotation_predicted: { ec: order.map((index) => cells[index]) },
+    });
+    const identity = ids.map((_, index) => index);
+    const base = build(identity);
+    const permuted = build(shuffled(identity, random));
+
+    expect(generateDatasetHash(permuted)).toBe(generateDatasetHash(base));
+    expect(generateLegacyDatasetHash(permuted)).toBe(generateLegacyDatasetHash(base));
+  });
+
+  it('changes when an id, a value, a pairing or the count changes', () => {
+    const base = {
+      protein_ids: ['P1', 'P2', 'P3'],
+      annotations: { length: { kind: 'numeric' as const, values: [] } },
+      numeric_annotation_data: { length: new Float64Array([10, 20, 30]) },
+    };
+    const hash = generateDatasetHash(base);
+
+    expect(generateDatasetHash({ ...base, protein_ids: ['P1', 'P2', 'P4'] })).not.toBe(hash);
+    expect(
+      generateDatasetHash({
+        ...base,
+        numeric_annotation_data: { length: new Float64Array([10, 20, 31]) },
+      }),
+    ).not.toBe(hash);
+    // Same ids and same values, but P1 and P2 swap values.
+    expect(
+      generateDatasetHash({
+        ...base,
+        numeric_annotation_data: { length: new Float64Array([20, 10, 30]) },
+      }),
+    ).not.toBe(hash);
+    expect(generateDatasetHash(['P1', 'P2'])).not.toBe(generateDatasetHash(['P1', 'P2', 'P2']));
+    // An xor-only combine would cancel the duplicated pair.
+    expect(generateDatasetHash(['P1', 'P2', 'P2'])).not.toBe(generateDatasetHash(['P1']));
+    expect(generateDatasetHash(['P1', 'P1', 'P2', 'P2'])).not.toBe(
+      generateDatasetHash(['P3', 'P3']),
+    );
+  });
+
+  it('pins the stored values of a dataset with annotations, numeric data and predictions', () => {
     const dataset = {
       protein_ids: ['P2', 'P1', 'P3'],
       annotations: {
@@ -526,15 +568,14 @@ describe('generateDatasetHash value stability', () => {
       family: [null, null, { value: 'a', confidence: 0.8, source: 'P1' }],
     };
 
-    expect(generateDatasetHash(dataset)).toBe('5d5799bb4909e07d');
+    const hash = generateDatasetHash(dataset);
+    expect(hash).toBe('b24a6df957e3c283');
     expect(generateDatasetHash({ ...dataset, annotation_predicted: predictions })).toBe(
-      'b74f5a0a2861ab1f',
+      '61b29d20a92d5de9',
     );
-    // The legend's storage key before predictions joined its hash.
-    expect(generateLegacyDatasetHash({ ...dataset, annotation_predicted: predictions })).toBe(
-      '5d5799bb4909e07d',
-    );
-    expect(generateLegacyDatasetHash(dataset)).toBe('5d5799bb4909e07d');
+    // The hash without predictions, which the legend moves its older storage from.
+    expect(generateLegacyDatasetHash({ ...dataset, annotation_predicted: predictions })).toBe(hash);
+    expect(generateLegacyDatasetHash(dataset)).toBe(hash);
   });
 });
 
