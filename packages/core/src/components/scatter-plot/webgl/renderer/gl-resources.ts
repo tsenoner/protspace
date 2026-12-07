@@ -21,7 +21,6 @@ export class GLResources {
   dataPositionBuffer: WebGLBuffer | null = null;
   sizeBuffer: WebGLBuffer | null = null;
   colorBuffer: WebGLBuffer | null = null;
-  depthBuffer: WebGLBuffer | null = null;
   labelCountBuffer: WebGLBuffer | null = null;
   shapeBuffer: WebGLBuffer | null = null;
   predictedBuffer: WebGLBuffer | null = null;
@@ -34,13 +33,12 @@ export class GLResources {
   linearFramebuffer: FramebufferResources | null = null;
   density: DensityResources | null = null;
 
-  /** The 6 attribute buffers + quad buffer, in VAO-binding order. */
+  /** The attribute buffers + quad buffer, in VAO-binding order. */
   private get vertexBuffers(): WebGLBuffer[] {
     return [
       this.dataPositionBuffer,
       this.sizeBuffer,
       this.colorBuffer,
-      this.depthBuffer,
       this.labelCountBuffer,
       this.shapeBuffer,
       this.predictedBuffer,
@@ -51,7 +49,7 @@ export class GLResources {
   }
 
   /**
-   * Allocate the 6 attribute buffers, the quad buffer, and the label texture.
+   * Allocate the attribute buffers, the quad buffer, and the label texture.
    * (The VAO is built by the renderer's `createPointVAO` and the two programs by
    * the shader-init methods; those assign onto this holder after creation.)
    */
@@ -59,7 +57,6 @@ export class GLResources {
     this.dataPositionBuffer = gl.createBuffer();
     this.sizeBuffer = gl.createBuffer();
     this.colorBuffer = gl.createBuffer();
-    this.depthBuffer = gl.createBuffer();
     this.labelCountBuffer = gl.createBuffer();
     this.shapeBuffer = gl.createBuffer();
     this.predictedBuffer = gl.createBuffer();
@@ -107,7 +104,6 @@ export class GLResources {
     this.dataPositionBuffer = null;
     this.sizeBuffer = null;
     this.colorBuffer = null;
-    this.depthBuffer = null;
     this.labelCountBuffer = null;
     this.shapeBuffer = null;
     this.predictedBuffer = null;

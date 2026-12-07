@@ -8,6 +8,7 @@ import type { PlotData, VisualizationData } from '@protspace/utils';
 import { createStyleGetters, type StyleConfig } from '../../styling/style-getters';
 import * as d3 from 'd3';
 import { makeRenderer } from './test-support/renderer-fixture';
+import { internalsOf } from './test-support/renderer-internals';
 import { liveStyle } from './test-support/style-fixture';
 import type { MockGLOptions } from './test-support/mock-webgl2';
 import { createPerfCounters, perfCounters } from '../../../../utils/perf-counters';
@@ -204,5 +205,101 @@ describe('legend changes through the per-record style table', () => {
     expect(renderer.visiblePointCount).toBe(
       Array.from({ length: N }, (_, i) => (i * 7) % 9).filter((c) => c !== 2).length,
     );
+  });
+});
+
+describe('a recolour through the per-record style table', () => {
+  /** Two single-valued annotations over the same proteins. */
+  function twoAnnotations(): VisualizationData {
+    const data = makeData(9);
+    const names = Array.from({ length: 5 }, (_, i) => `d${i}`);
+    data.annotations.other = {
+      values: names,
+      colors: names.map((_, i) => `#${(0x804020 + i * 0x030303).toString(16)}`),
+      shapes: names.map(() => 'circle'),
+    };
+    data.annotation_data.other = Int32Array.from({ length: N }, (_, i) => (i * 3) % 5);
+    return data;
+  }
+
+  it('re-sorts by uploading the positions and the record ids alone', () => {
+    const data = twoAnnotations();
+    const zOrder = (prefix: string, n: number) =>
+      Object.fromEntries(Array.from({ length: n }, (_, i) => [`${prefix}${i}`, n - 1 - i]));
+    let getters = createStyleGetters(data, { ...config, zOrderMapping: zOrder('c', 9) });
+    const { renderer, gl } = makeRenderer({ style: liveStyle(() => getters) });
+    const pd = plotData(data);
+    renderer.render(pd);
+
+    gl.bufferSubData.mockClear();
+    const bytesBefore = renderer.uploadedBytesTotal;
+    getters = createStyleGetters(data, {
+      ...config,
+      selectedAnnotation: 'other',
+      zOrderMapping: zOrder('d', 5),
+    });
+    renderer.invalidateDepthOrder();
+    renderer.invalidateStyleCache();
+    renderer.render(pd);
+
+    const uploads = gl.bufferSubData.mock.calls.map(([target, , data]) => [
+      target,
+      data.byteLength,
+    ]);
+    expect(uploads).toEqual([
+      [gl.ARRAY_BUFFER, N * 8],
+      [gl.ARRAY_BUFFER, N * 4],
+    ]);
+    // The record ids in the new paint order, by legend z-order.
+    const { recordTable, sortOrder } = internalsOf(renderer);
+    const rows = data.annotation_data.other as Int32Array;
+    const ranks = Array.from(sortOrder.subarray(0, N), (s) => rows[s]);
+    expect(Array.from(recordTable.ids.subarray(0, N))).toEqual(ranks);
+    expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+    // Besides those 12 bytes a point, only the record table's texels.
+    const texels = recordTable.staged!.texels.byteLength;
+    expect(renderer.uploadedBytesTotal - bytesBefore).toBe(N * 12 + texels);
+  });
+
+  it('stages every channel itself when the device refuses the table', () => {
+    // The table is 1024 texels wide; this driver refuses anything wider than 1000.
+    const data = makeData(9);
+    let getters = createStyleGetters(data, config);
+    const { renderer, gl } = makeRenderer({
+      style: liveStyle(() => getters),
+      driverTextureLimit: 1000,
+    });
+    const pd = plotData(data);
+    renderer.render(pd);
+    const internals = internalsOf(renderer);
+    expect(internals.recordTable.staged).toBeNull();
+
+    gl.bufferSubData.mockClear();
+    getters = createStyleGetters(data, { ...config, hiddenAnnotationValues: ['c4'] });
+    renderer.invalidateCategoryStyles();
+    renderer.render(pd);
+    expect(internals.recordTable.staged).toBeNull();
+
+    // As a renderer staging without a table has them: its pass hides no records.
+    const plain = makeRenderer({
+      style: {
+        ...liveStyle(() => getters),
+        createStylePass: () => {
+          const { records, resolve } = getters.createStylePass();
+          return { records, resolve };
+        },
+      },
+    }).renderer;
+    plain.render(pd);
+    const ours = internals.stageArrays;
+    const theirs = internalsOf(plain).stageArrays;
+    for (const channel of ['colors', 'sizes', 'shapes', 'labelCounts', 'predicted'] as const) {
+      expect(ours[channel]).toEqual(theirs[channel]);
+    }
+    const hidden = Array.from({ length: N }, (_, s) => s).filter((s) => (s * 7) % 9 === 4);
+    expect(hidden.every((s) => ours.colors[s * 4 + 3] === 0)).toBe(true);
+    // The colours went up with the hiding, as staging without a table sends them.
+    const uploads = gl.bufferSubData.mock.calls.map(([, , data]) => data.byteLength);
+    expect(uploads).toContain(N * 16);
   });
 });

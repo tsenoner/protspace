@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createPerfCounters } from './perf-counters';
+import { createPerfCounters, stagePhase } from './perf-counters';
 
 type Exposed = { __protspacePerfCounters?: Record<string, number> };
 
@@ -40,5 +40,25 @@ describe('createPerfCounters', () => {
   it('returns a new zeroed set on every call', () => {
     createPerfCounters().restage++;
     expect(Object.values(createPerfCounters()).every((v) => v === 0)).toBe(true);
+  });
+});
+
+describe('stagePhase', () => {
+  it('adds the phase time to its counter and leaves a measure in the timeline', () => {
+    const counters = createPerfCounters();
+    const measure = vi.spyOn(performance, 'measure');
+    const start = performance.now() - 5;
+    const end = stagePhase('Sort', start, counters);
+    expect(end).toBeGreaterThanOrEqual(start + 5);
+    expect(counters.stageSortMs).toBe(end - start);
+    expect(measure).toHaveBeenCalledWith('protspace:stage-sort', { start, end });
+    measure.mockRestore();
+  });
+
+  it('does nothing with counters off', () => {
+    const measure = vi.spyOn(performance, 'measure');
+    expect(stagePhase('Upload', 1, null)).toBe(0);
+    expect(measure).not.toHaveBeenCalled();
+    measure.mockRestore();
   });
 });

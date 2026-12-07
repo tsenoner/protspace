@@ -21,9 +21,8 @@ describe('packPointStyle', () => {
     expect(a.labelCounts[1]).toBe(1);
     expect(a.shapes[1]).toBe(0);
     expect(a.predicted[1]).toBe(0);
-    // Position and depth are the staging pass's to write, not the style's.
+    // Position is the staging pass's to write, not the style's.
     expect(a.dataPositions[2]).toBe(0);
-    expect(a.depths[1]).toBe(0);
   });
 
   it('applies DIAMOND_SIZE_SCALE for shapeIndex 2 (diamond)', () => {

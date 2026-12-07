@@ -406,7 +406,6 @@ export class ExportRenderer {
       dataPositions,
       sizes,
       colors,
-      depths,
       labelCounts,
       shapes,
       predicted,
@@ -423,7 +422,6 @@ export class ExportRenderer {
     const dataPositionBuffer = gl.createBuffer();
     const sizeBuffer = gl.createBuffer();
     const colorBuffer = gl.createBuffer();
-    const depthBuffer = gl.createBuffer();
     const labelCountBuffer = gl.createBuffer();
     const shapeBuffer = gl.createBuffer();
     const predictedBuffer = gl.createBuffer();
@@ -437,9 +435,6 @@ export class ExportRenderer {
 
     gl.bindBuffer(gl.ARRAY_BUFFER, colorBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, colors.subarray(0, pointCount * 4), gl.STATIC_DRAW);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, depthBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, depths.subarray(0, pointCount), gl.STATIC_DRAW);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, labelCountBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, labelCounts.subarray(0, pointCount), gl.STATIC_DRAW);
@@ -493,7 +488,6 @@ export class ExportRenderer {
         dataPosition: dataPositionBuffer,
         size: sizeBuffer,
         color: colorBuffer,
-        depth: depthBuffer,
         labelCount: labelCountBuffer,
         shape: shapeBuffer,
         predicted: predictedBuffer,
@@ -590,7 +584,6 @@ export class ExportRenderer {
     gl.deleteBuffer(dataPositionBuffer);
     gl.deleteBuffer(sizeBuffer);
     gl.deleteBuffer(colorBuffer);
-    gl.deleteBuffer(depthBuffer);
     gl.deleteBuffer(labelCountBuffer);
     gl.deleteBuffer(shapeBuffer);
     gl.deleteBuffer(predictedBuffer);
@@ -621,10 +614,10 @@ export class ExportRenderer {
       labelAtlas ? new Uint8Array(labelAtlas.byteLength) : null,
     );
 
-    // Stage slots by depth through the SAME staging as the live path
-    // (stageInPaintOrder): the live path is canonical, so the export includes
-    // opacity-0 slots (invisible — two-pass selection pixels unchanged) and uses the identical
-    // stable far->near sort and the same sorted-k selectedStartIndex.
+    // Stage slots in the SAME paint order as the live path (buildPaintOrder): the live
+    // path is canonical, so the export includes opacity-0 slots (invisible — two-pass
+    // selection pixels unchanged) and uses the identical stable far->near sort and the
+    // same sorted-k selectedStartIndex.
     const count = pd.length;
 
     // The index order and the per-slot pass scratch, sized to the staged count

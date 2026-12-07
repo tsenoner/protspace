@@ -2,8 +2,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import { makeRenderer, plotData, styleGetters } from './test-support/renderer-fixture';
 import { internalsOf } from './test-support/renderer-internals';
-import { restageStyles, stageInPaintOrder, stagePositions } from './pass-staging';
+import { gatherInPaintOrder, stagePositions } from './pass-staging';
 import type * as PassStaging from './pass-staging';
+import { bucketDepthsDescending } from './depth-sort';
+import type * as DepthSort from './depth-sort';
 import { createPerfCounters, perfCounters } from '../../../../utils/perf-counters';
 import type * as PerfCounters from '../../../../utils/perf-counters';
 
@@ -11,10 +13,13 @@ vi.mock('./pass-staging', async (importOriginal) => {
   const actual = await importOriginal<typeof PassStaging>();
   return {
     ...actual,
-    stageInPaintOrder: vi.fn(actual.stageInPaintOrder),
-    restageStyles: vi.fn(actual.restageStyles),
+    gatherInPaintOrder: vi.fn(actual.gatherInPaintOrder),
     stagePositions: vi.fn(actual.stagePositions),
   };
+});
+vi.mock('./depth-sort', async (importOriginal) => {
+  const actual = await importOriginal<typeof DepthSort>();
+  return { ...actual, bucketDepthsDescending: vi.fn(actual.bucketDepthsDescending) };
 });
 vi.mock('../../../../utils/perf-counters', async (importOriginal) => {
   const actual = await importOriginal<typeof PerfCounters>();
@@ -28,7 +33,8 @@ const FLAGS = ['positions', 'styles', 'depthOrder', 'capacity', 'depths'] as con
 type Flag = (typeof FLAGS)[number];
 
 /**
- * A staging render re-sorts, restyles in the staged order, or only moves the points in it:
+ * A staging render re-sorts (writes every slot in a new order), restyles in the staged
+ * order, or only moves the points in it:
  * new positions for the same slots with no style change (moved depths change the style
  * signature, so they restage styles).
  */
@@ -56,17 +62,38 @@ describe('WebGLRenderer staging branch per flag combination', () => {
     if (on.has('depthOrder')) renderer.invalidateDepthOrder();
     // Moves every sampled depth, and with them the style signature.
     if (on.has('depths')) depth = 0.5;
-    vi.mocked(stageInPaintOrder).mockClear();
-    vi.mocked(restageStyles).mockClear();
+    vi.mocked(bucketDepthsDescending).mockClear();
+    vi.mocked(gatherInPaintOrder).mockClear();
     vi.mocked(stagePositions).mockClear();
     Object.assign(counters, createPerfCounters());
     // Past MIN_CAPACITY, so the capacity is planned afresh; the length moves the data signature.
     renderer.render(plotData(on.has('capacity') ? 2000 : 4));
 
     const branch = expectedBranch(on);
-    expect(stageInPaintOrder).toHaveBeenCalledTimes(branch === 'resort' ? 1 : 0);
-    expect(restageStyles).toHaveBeenCalledTimes(branch === 'restyle' ? 1 : 0);
+    expect(bucketDepthsDescending).toHaveBeenCalledTimes(branch === 'resort' ? 1 : 0);
+    expect(gatherInPaintOrder).toHaveBeenCalledTimes(
+      branch === 'resort' || branch === 'restyle' ? 1 : 0,
+    );
+    // A re-sort writes the order from depth buckets, and the positions with it.
+    const gathered = vi.mocked(gatherInPaintOrder).mock.calls[0]?.[5];
+    if (gathered) expect(gathered.buckets !== null).toBe(branch === 'resort');
+    if (gathered) expect(gathered.positions !== null).toBe(branch === 'resort');
     expect(stagePositions).toHaveBeenCalledTimes(branch === 'reposition' ? 1 : 0);
     expect(counters.restage).toBe(branch === 'none' ? 0 : 1);
+  });
+});
+
+describe('WebGLRenderer re-sort of the points staged last', () => {
+  it('uploads nothing when no depth, style or position moved', () => {
+    const { renderer, gl } = makeRenderer();
+    vi.spyOn(internalsOf(renderer), 'renderWithGammaCorrection').mockImplementation(() => {});
+    const pd = plotData(4);
+    renderer.render(pd);
+    gl.bufferSubData.mockClear();
+    vi.mocked(bucketDepthsDescending).mockClear();
+    renderer.invalidateDepthOrder();
+    renderer.render(pd);
+    expect(bucketDepthsDescending).toHaveBeenCalledTimes(1);
+    expect(gl.bufferSubData).not.toHaveBeenCalled();
   });
 });
