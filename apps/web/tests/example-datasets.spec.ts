@@ -981,6 +981,35 @@ test.describe('Example datasets: a failed load keeps what is on screen', () => {
     expect(await getSelectedAnnotation(page)).toBe('ec');
   });
 
+  test('a Back that arrives before the router commits the menu entry still switches (a)', async ({
+    page,
+  }) => {
+    const { toast } = exampleFailureToast(page, SMALL.entry);
+    await openExplore(page, `?dataset=${SMALL.id}&annotation=length_fixed`, SMALL.count);
+    await page.route(SMALL.glob, failWith500);
+    const failed = page.waitForResponse(
+      (response) =>
+        response.status() === 500 && response.url().endsWith(SMALL.entry.url.replace(/^\.\//, '')),
+    );
+    // Go Back in the same task as the push of the menu entry: the router has
+    // not committed that entry yet, so React never sees the location change.
+    await page.evaluate((other) => {
+      const pushState = history.pushState.bind(history);
+      history.pushState = (state, unused, url) => {
+        pushState(state, unused, url);
+        if (String(url).includes(other)) {
+          history.pushState = pushState;
+          history.back();
+        }
+      };
+    }, OTHER.id);
+    await pickExample(page, OTHER.id);
+    await failed;
+    await expect(toast).toBeVisible({ timeout: 15_000 });
+    expect(await getProteinCount(page)).toBe(OTHER.count);
+    expect(await getSearch(page)).toBe(`?dataset=${SMALL.id}&annotation=length_fixed`);
+  });
+
   test('a deep link whose download fails at startup falls back, and Retry opens it (a)', async ({
     page,
   }) => {

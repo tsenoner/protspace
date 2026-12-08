@@ -220,5 +220,39 @@ export function useExploreUrlStateSync(
     controller.setRequestedView(requestState);
   }, [datasetParam, navigationType, requestState, startDatasetSwitch]);
 
+  // The router commits a location in a transition, so a Back that arrives
+  // before the commit of this hook's own push is batched with it: React then
+  // renders the entry it last committed, nothing above changes, and the effect
+  // never runs. Decide the dataset switch from the address bar instead; the
+  // effect, when it does run, finds the switch started and only records the
+  // view.
+  useEffect(() => {
+    const handlePopState = () => {
+      const controller = controllerRef.current;
+      if (!controller) {
+        return;
+      }
+
+      const current = new URLSearchParams(window.location.search);
+      const requested = getDatasetParam(current);
+      const action = decideUrlChange({
+        datasetParam: requested,
+        currentDatasetId: currentDatasetIdRef.current,
+        switchPending: pendingSwitchRef.current !== null,
+      });
+      if (action !== 'switch-dataset') {
+        return;
+      }
+
+      searchParamsRef.current = current;
+      controller.recordRequestedView(parseExploreViewRequest(current));
+      currentDatasetIdRef.current = requested;
+      startDatasetSwitch(controller, requested);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [startDatasetSwitch]);
+
   return { attachController };
 }
