@@ -44,6 +44,12 @@ export interface DecodedParquetBundle {
    * out, while `protspace convert` keeps them. 0 when every protein is placed.
    */
   unplacedProteinCount: number;
+  /**
+   * The index of `data.protein_ids` (`indexIds` in `utils/id-table.ts`), which the v3
+   * reader builds while refusing a repeated id; the decode worker transfers it. Absent or
+   * null when the reader built none, and the scatter plot builds it on first use.
+   */
+  proteinIdTable?: Int32Array | null;
 }
 
 /**

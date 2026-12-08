@@ -11,7 +11,8 @@ import { computeVisibilityModel, type VisibilityModel } from './visibility-model
 import type { ScalePair } from '../webgl/types';
 import {
   createPassScratch,
-  restageStyles,
+  gatherInPaintOrder,
+  packRecords,
   stageInPaintOrder,
 } from '../webgl/renderer/pass-staging';
 import { createStageArrays } from '../webgl/renderer/stage-point';
@@ -343,14 +344,15 @@ describe('category style pass', () => {
     expected.labelColorData!.set(target.labelColorData!);
     referenceRestage(hidden, pd, order, count, expected);
 
-    const { visibleCount } = restageStyles(
+    const pass = hidden.createStylePass();
+    pass.resolve(pd, count, scratch);
+    const { visibleCount } = gatherInPaintOrder(
       target,
-      hidden.createStylePass(),
       scratch,
+      packRecords(pass.records, target),
       order,
-      pd,
       count,
-      count,
+      { buckets: null, positions: null, selectionActive: false, tally: null },
     );
     expect(visibleCount).toBe(Array.from(order).filter((slot) => scratch.opacity[slot] > 0).length);
     expect(visibleCount).toBeLessThan(count);

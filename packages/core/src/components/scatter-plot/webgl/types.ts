@@ -113,7 +113,6 @@ export interface PointAttribLocations {
   dataPosition: number;
   size: number;
   color: number;
-  depth: number;
   labelCount: number;
   shape: number;
   predicted: number;

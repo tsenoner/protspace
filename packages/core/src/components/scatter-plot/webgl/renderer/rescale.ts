@@ -65,7 +65,7 @@ export function rescaleBetween(from: ScaleSnapshot, to: ScalePair): Rescale | nu
  * domain flips both), for {@link mapLinear}. `flat` is what d3 uses as the
  * interpolation parameter when the domain is a single point.
  */
-interface LinearAxis {
+export interface LinearAxis {
   readonly d0: number;
   readonly span: number;
   readonly r0: number;

@@ -3,13 +3,15 @@ import * as d3 from 'd3';
 import type { PlotData, VisualizationData } from '@protspace/utils';
 import { createStyleGetters, type StyleConfig } from '../../styling/style-getters';
 import type { PointStylePass, ScalePair } from '../types';
-import { createPassScratch, packRecords, stageInPaintOrder } from './pass-staging';
+import { createPassScratch, gatherInPaintOrder, packRecords } from './pass-staging';
+import { bucketDepthsDescending } from './depth-sort';
 import { createStageArrays, type StagePointArrays } from './stage-point';
 import { RECORD_FLOATS } from './point-shaders';
 import { replayVertex } from './test-support/vertex-replay';
 import {
   canRestyle,
   collectStagedRecords,
+  createRecordTally,
   markedFirstDrawn,
   shownSlotCount,
   writeRecordTexels,
@@ -96,22 +98,26 @@ const legendConfig: StyleConfig = {
 const passOf = (data: VisualizationData, config: StyleConfig): PointStylePass =>
   createStyleGetters(data, config).createStylePass();
 
-/** Stage `pd` with or without a record table; with one, keep the table too. */
+/**
+ * Stage `pd` as the live renderer does, with or without a record table; with
+ * one, keep the table too.
+ */
 function stage(pd: PlotData, pass: PointStylePass, table: boolean, selectionActive = false) {
   const count = pd.length;
   const target = createStageArrays(count, 8, null);
   if (table) target.recordIds = new Float32Array(count);
   const order = new Uint32Array(count);
-  const { selectedStartIndex: cut, packed } = stageInPaintOrder(
-    target,
-    pass,
-    createPassScratch(count),
-    order,
-    pd,
-    scales,
-    count,
+  const scratch = createPassScratch(count);
+  pass.resolve(pd, count, scratch);
+  const packed = packRecords(pass.records, target);
+  const next = bucketDepthsDescending(scratch.depth, count, scratch.sortScratch)!;
+  const tally = table ? createRecordTally(pass.records.codes!) : null;
+  const { selectedStartIndex: cut } = gatherInPaintOrder(target, scratch, packed, order, count, {
+    buckets: { ids: scratch.sortScratch, next },
+    positions: { pd, scales },
     selectionActive,
-  );
+    tally,
+  });
   let staged: StagedRecords | null = null;
   if (table) {
     staged = collectStagedRecords(
@@ -123,7 +129,7 @@ function stage(pd: PlotData, pass: PointStylePass, table: boolean, selectionActi
     );
     writeRecordTexels(staged!, packed, pass.hiddenRecords!);
   }
-  return { target, order, cut, staged };
+  return { target, order, cut, staged, tally };
 }
 
 /** What the vertex shader draws: each slot's own style, or its record's. */
@@ -149,13 +155,18 @@ function expectDrawnAsStaged(
   expect(Array.from(table.order)).toEqual(Array.from(plain.order));
   expect(table.cut).toBe(plain.cut);
   expect(table.target.dataPositions).toEqual(plain.target.dataPositions);
-  expect(table.target.depths).toEqual(plain.target.depths);
   expect(table.target.predicted).toEqual(plain.target.predicted);
   const view = drawn(table.target, table.staged!, count);
   expect(view.colors).toEqual(plain.target.colors);
   expect(view.sizes).toEqual(plain.target.sizes);
   expect(view.shapes).toEqual(plain.target.shapes);
   expect(view.labelCounts).toEqual(plain.target.labelCounts);
+  // What staging tallied is what counting the staged slots afresh gives.
+  const { tally, staged } = table;
+  expect(tally!.named).toBe(true);
+  expect(tally!.drawn).toEqual(staged!.drawn);
+  expect(tally!.firstDrawn).toEqual(staged!.firstDrawn);
+  expect(tally!.selectedTier).toEqual(staged!.selectedTier);
 }
 
 describe('per-record style table', () => {

@@ -10,6 +10,7 @@ import {
   type VisualizationData,
 } from '@protspace/utils';
 import { decodeParquetBundle } from './bundle';
+import { buildIdTable } from '../../../utils/id-table';
 
 /**
  * Missing coordinates, in both bundle readers.
@@ -298,6 +299,12 @@ describe('a column whose kind only an unplaced protein decides', () => {
 });
 
 describe('the v3 protein-set cut', () => {
+  it('indexes the proteins it keeps, not the ones it read', async () => {
+    const { data, proteinIdTable, unplacedProteinCount } = await decodeParquetBundle(v3Bundle());
+    expect(unplacedProteinCount).toBe(1);
+    expect(proteinIdTable).toEqual(buildIdTable(data.protein_ids));
+  });
+
   it('slices numeric annotations and projections in step with the protein ids', async () => {
     const { data } = await decodeParquetBundle(v3Bundle());
     expect(data.protein_ids).toEqual(['P0', 'P1', 'P2']);

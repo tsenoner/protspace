@@ -15,13 +15,10 @@
 
 import type { PointStylePass, PointStyleRecords } from '../types';
 import { RECORD_FLOATS, RECORD_STYLE_WIDTH } from './point-shaders';
-import { packRecords, type PackedRecords } from './pass-staging';
+import { SELECTED_TIER_MIN_ALPHA, packRecords, type PackedRecords } from './pass-staging';
 import type { StagePointStyleArrays } from './stage-point';
 import { drainGlErrors } from './device-limits';
 import { RECORD_STYLE_TEXTURE_UNIT, bindTextureAt, setClampedFilter } from './texture-units';
-import { SELECTED_OPACITY_THRESHOLD } from '../../paint-depth';
-
-const SELECTED_TIER_MIN_ALPHA = SELECTED_OPACITY_THRESHOLD - 1e-6;
 /** Floats per row of the texture: `RECORD_STYLE_WIDTH` RGBA texels. */
 const ROW_FLOATS = RECORD_STYLE_WIDTH * 4;
 
@@ -45,15 +42,53 @@ export interface StagedRecords {
   readonly texels: Float32Array;
 }
 
+/**
+ * {@link StagedRecords}' counts, tallied while staging writes the slots
+ * (`gatherInPaintOrder`) rather than in a pass of their own.
+ */
+export interface RecordTally {
+  readonly codes: RecordCodes;
+  readonly drawn: Uint32Array;
+  readonly firstDrawn: Int32Array;
+  readonly selectedTier: Uint32Array;
+  /** False when a slot's record is not one of `codes`: then no table is kept. */
+  named: boolean;
+}
+
+export function createRecordTally(codes: RecordCodes): RecordTally {
+  const n = codes.count;
+  return {
+    codes,
+    drawn: new Uint32Array(n),
+    firstDrawn: new Int32Array(n).fill(-1),
+    selectedTier: new Uint32Array(n),
+    named: true,
+  };
+}
+
 function recordTableRows(recordCount: number): number {
   return Math.max(1, Math.ceil((recordCount * RECORD_FLOATS) / ROW_FLOATS));
+}
+
+/** The table over the slots `tally` counted, or null when it could not name one. */
+function stagedFromTally(tally: RecordTally, hidden: readonly boolean[]): StagedRecords | null {
+  if (!tally.named) return null;
+  const n = tally.codes.count;
+  return {
+    codes: tally.codes,
+    drawn: tally.drawn,
+    firstDrawn: tally.firstDrawn,
+    selectedTier: tally.selectedTier,
+    hidden: hidden.slice(0, n),
+    texels: new Float32Array(recordTableRows(n) * ROW_FLOATS),
+  };
 }
 
 /**
  * The table over `count` slots staged with record ids (`recordIds[k]` for the
  * slot drawn k-th) and their unhidden alpha (`colors[4k + 3]`), or null when a
  * slot's record is not one of `codes`: a restyle could not name it, so staging
- * keeps no table. Reads both in draw order, so it is one sequential pass.
+ * keeps no table. What staging tallies as it writes them, counted afresh.
  */
 export function collectStagedRecords(
   codes: RecordCodes,
@@ -62,29 +97,19 @@ export function collectStagedRecords(
   count: number,
   hidden: readonly boolean[],
 ): StagedRecords | null {
-  const n = codes.count;
-  const drawn = new Uint32Array(n);
-  const firstDrawn = new Int32Array(n).fill(-1);
-  const selectedTier = new Uint32Array(n);
+  const tally = createRecordTally(codes);
+  const { drawn, firstDrawn, selectedTier } = tally;
   for (let k = 0; k < count; k++) {
     const r = recordIds[k];
-    if (!(r >= 0 && r < n)) return null;
+    if (!(r >= 0 && r < codes.count)) return null;
     const alpha = colors[k * 4 + 3];
     if (alpha > 0) {
       drawn[r]++;
       if (firstDrawn[r] < 0) firstDrawn[r] = k;
     }
-    // Alpha is the opacity rounded to float32: count near the threshold too.
     if (alpha >= SELECTED_TIER_MIN_ALPHA) selectedTier[r]++;
   }
-  return {
-    codes,
-    drawn,
-    firstDrawn,
-    selectedTier,
-    hidden: hidden.slice(0, n),
-    texels: new Float32Array(recordTableRows(n) * ROW_FLOATS),
-  };
+  return stagedFromTally(tally, hidden);
 }
 
 /**
@@ -168,6 +193,8 @@ export class RecordStyleTable {
   ids = new Float32Array(0);
   /** The table the staged points draw through, or null when the last stage kept none. */
   staged: StagedRecords | null = null;
+  /** The records {@link staged} was packed from, for {@link drop}. */
+  private packed: PackedRecords | null = null;
   private tex: WebGLTexture | null = null;
   /** Rows the texture is allocated with; 0 before its first upload. */
   private rows = 0;
@@ -185,6 +212,7 @@ export class RecordStyleTable {
   reset(): void {
     this.tex = null;
     this.staged = null;
+    this.packed = null;
     this.rows = 0;
   }
 
@@ -204,15 +232,16 @@ export class RecordStyleTable {
 
   /**
    * Whether this stage keeps a table, and if so point staging (`target`) at the
-   * record ids it writes. It needs a pass that hides per record and keys every
-   * record by category code: a single-valued annotation, so no pie markers.
+   * record ids it writes, and the tally it fills as it writes them. It needs a
+   * pass that hides per record and keys every record by category code: a
+   * single-valued annotation, so no pie markers. Call after the pass resolved.
    */
   prepare(
     pass: PointStylePass,
     target: StagePointStyleArrays,
     pies: boolean,
     maxTextureSize: number,
-  ): boolean {
+  ): RecordTally | null {
     const codes = pass.records.codes;
     const table =
       !pies &&
@@ -221,42 +250,51 @@ export class RecordStyleTable {
       recordTableRows(codes.count) <= maxTextureSize &&
       !!pass.hiddenRecords;
     target.recordIds = table ? this.ids : null;
-    return table;
+    return table ? createRecordTally(codes) : null;
   }
 
   /**
-   * After staging `count` slots into `colors` with `packed` records: keep the
-   * table they were staged for, if any.
+   * After staging `count` slots into `target` with `packed` records: keep the
+   * table `tally` counted them for, if any. True when the table was dropped,
+   * which rewrote the colours, sizes, shapes and label counts.
    */
   keep(
     pass: PointStylePass,
-    table: boolean,
+    tally: RecordTally | null,
     packed: PackedRecords,
-    colors: Float32Array,
+    target: StagePointStyleArrays,
     count: number,
-  ): void {
+  ): boolean {
     this.staged = null;
-    if (!table) return;
+    this.packed = null;
+    if (!tally) return false;
     const hidden = pass.hiddenRecords!;
-    const staged = collectStagedRecords(pass.records.codes!, this.ids, colors, count, hidden);
+    const staged = stagedFromTally(tally, hidden);
     if (!staged) {
-      this.drop(colors, count, hidden);
-      return;
+      this.drop(target, count, packed, hidden);
+      return true;
     }
     writeRecordTexels(staged, packed, hidden);
     this.staged = staged;
+    this.packed = packed;
+    return false;
   }
 
   /**
-   * Upload the table before the staged colours. A table the device refuses is
-   * dropped, so the first `count` colours take its hiding back. Returns the
-   * bytes uploaded.
+   * Upload the table before the staged styles. A table the device refuses is
+   * dropped, so the first `count` slots of `target` take its styles and hiding
+   * back. Returns the bytes uploaded, and whether the table was dropped.
    */
-  upload(gl: WebGL2RenderingContext, colors: Float32Array, count: number): number {
-    if (!this.staged) return 0;
+  upload(
+    gl: WebGL2RenderingContext,
+    target: StagePointStyleArrays,
+    count: number,
+  ): { bytes: number; dropped: boolean } {
+    const packed = this.packed;
+    if (!this.staged || !packed) return { bytes: 0, dropped: false };
     const bytes = this.uploadTexels(gl);
-    if (!bytes) this.drop(colors, count);
-    return bytes;
+    if (!bytes) this.drop(target, count, packed);
+    return { bytes, dropped: !bytes };
   }
 
   /**
@@ -273,13 +311,31 @@ export class RecordStyleTable {
   }
 
   /**
-   * Draw the first `count` staged slots without a table: a slot of a hidden
-   * record was staged unhidden, so it takes opacity 0, as staging gives it.
+   * Draw the first `count` staged slots without a table. Staging wrote only
+   * their record ids and unhidden alpha, so each takes its record's packed
+   * colour, size, shape and label count, and a slot of a hidden record opacity
+   * 0, as staging without a table gives them.
    */
-  private drop(colors: Float32Array, count: number, hidden = this.staged?.hidden ?? []): void {
+  private drop(
+    target: StagePointStyleArrays,
+    count: number,
+    packed: PackedRecords,
+    hidden = this.staged?.hidden ?? [],
+  ): void {
     this.staged = null;
+    this.packed = null;
+    const { colors, sizes, shapes, labelCounts } = target;
+    const records = packed.channels;
     for (let k = 0; k < count; k++) {
-      if (hidden[this.ids[k]]) colors[k * 4 + 3] = 0;
+      const r = this.ids[k];
+      const c = k * 4;
+      colors[c] = records.colors[r * 4];
+      colors[c + 1] = records.colors[r * 4 + 1];
+      colors[c + 2] = records.colors[r * 4 + 2];
+      if (hidden[r]) colors[c + 3] = 0;
+      sizes[k] = records.sizes[r];
+      shapes[k] = records.shapes[r];
+      labelCounts[k] = records.labelCounts[r];
     }
   }
 

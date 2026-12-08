@@ -212,6 +212,18 @@ describe('WebGLRenderer label atlas', () => {
     renderer.render(plotData(1000));
     expect(gl.bufferSubData.mock.calls.length).toBeGreaterThan(colorUploadsBefore);
   });
+
+  it('uploads no vertex buffer on a re-sort that keeps the order', () => {
+    // Same points, same depths: the staged order stands, and every staged array with it.
+    const { renderer, gl } = makeRenderer({ maxTextureSize: 8192, colors: ['#f00', '#0f0'] });
+    const pd = plotData(1000);
+    renderer.render(pd);
+
+    gl.bufferSubData.mockClear();
+    renderer.invalidateDepthOrder();
+    renderer.render(pd);
+    expect(gl.bufferSubData).not.toHaveBeenCalled();
+  });
 });
 
 describe('WebGLRenderer label atlas is allocated only when it is needed', () => {

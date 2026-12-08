@@ -7,7 +7,6 @@ function mockGL() {
     'a_dataPosition',
     'a_pointSize',
     'a_color',
-    'a_depth',
     'a_labelCount',
     'a_shape',
     'a_predicted',
@@ -32,12 +31,11 @@ describe('resolvePointLocations', () => {
       dataPosition: 0,
       size: 1,
       color: 2,
-      depth: 3,
-      labelCount: 4,
-      shape: 5,
-      predicted: 6,
-      record: 7,
-      prevPosition: 8,
+      labelCount: 3,
+      shape: 4,
+      predicted: 5,
+      record: 6,
+      prevPosition: 7,
     });
   });
 

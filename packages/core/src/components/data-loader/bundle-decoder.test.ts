@@ -38,6 +38,7 @@ vi.mock('./utils/bundle', () => ({ decodeParquetBundle: mocks.decodeParquetBundl
 
 import { generateDatasetHash, generateLegacyDatasetHash } from '@protspace/utils';
 import { decodeBundle } from './bundle-decoder';
+import { rememberedIdTable } from '../../utils/id-table';
 
 const decoded = (formatVersion: number): DecodedParquetBundle => ({
   data: {
@@ -105,6 +106,30 @@ describe('decodeBundle', () => {
     expect(result.settings).toBeNull();
     expect(result.formatVersion).toBe(3);
     expect(mocks.decodeParquetBundle).not.toHaveBeenCalled();
+  });
+
+  it('remembers the id index the reader built, on either thread, for its ids', async () => {
+    const table = Int32Array.of(0, 1);
+    mocks.reply.mockImplementation((worker: FakeWorker) =>
+      answer(worker, {
+        ok: true,
+        ...decoded(3),
+        proteinIdTable: table,
+        datasetHash: 'h',
+        legacyDatasetHash: 'l',
+      }),
+    );
+    expect(rememberedIdTable((await decodeBundle(bytes, reread)).data.protein_ids)).toBe(table);
+
+    vi.stubGlobal('Worker', undefined);
+    const mainIndexed = { ...decoded(3), proteinIdTable: Int32Array.of(1, 0) };
+    mocks.decodeParquetBundle.mockResolvedValueOnce(mainIndexed);
+    await decodeBundle(bytes, reread);
+    expect(rememberedIdTable(mainIndexed.data.protein_ids)).toBe(mainIndexed.proteinIdTable);
+
+    // A legacy read builds none, so its ids get theirs on first use.
+    await decodeBundle(bytes, reread);
+    expect(rememberedIdTable(mainThread.data.protein_ids)).toBeUndefined();
   });
 
   it('transfers the bytes to the worker instead of cloning them', async () => {

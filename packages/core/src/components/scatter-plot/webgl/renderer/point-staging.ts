@@ -1,6 +1,6 @@
 /**
- * The painter order `stageInPaintOrder` (pass-staging.ts) stages both the live
- * points and the export in, so the two cannot drift.
+ * The painter order both the live points and the export draw in, so the two
+ * cannot drift.
  *
  * EVERY slot is ordered, opacity-0 ones included: they are invisible but kept
  * so the sort order is stable across visibility toggles. Indices sort far->near
@@ -33,35 +33,30 @@ interface PaintOrderPlan {
  * Compute the canonical painter-order plan for `count` slots.
  *
  * @param order        Caller-owned scratch (length >= count); sorted in place and returned.
- * @param depths       Per-slot depth scratch indexed by ORIGINAL slot index (length >= count).
- *                     Caller fills `depths[i]` for every `i < count` before calling.
- * @param count        Number of slots to stage.
+ * @param depths       Per-slot depth indexed by ORIGINAL slot index (length >= count).
+ * @param opacity      Per-slot opacity indexed by ORIGINAL slot index (length >= count):
+ *                     what the selection cut reads.
+ * @param count        Number of slots to order.
  * @param selectionActive Whether a selection is active (enables the two-pass cut).
- * @param getOpacityAtSortedSlot Returns the opacity of the slot drawn at sorted
- *                     position `k` (i.e. for `order[k]`). Called once per slot in
- *                     sorted order, so the caller can stage each slot there while
- *                     we locate `firstSelected`.
  * @param sortScratch  Caller-owned scratch (length >= count); the depth sort's second buffer.
  */
 export function buildPaintOrder(
   order: Uint32Array,
   depths: Float32Array,
+  opacity: ArrayLike<number>,
   count: number,
   selectionActive: boolean,
-  getOpacityAtSortedSlot: (sortedIndex: number, srcSlot: number) => number,
   sortScratch: Uint32Array,
 ): PaintOrderPlan {
   sortIndicesByDepthDescending(order, depths, count, sortScratch);
-
-  let firstSelected = -1;
-  for (let k = 0; k < count; k++) {
-    const opacity = getOpacityAtSortedSlot(k, order[k]);
-    if (selectionActive && firstSelected === -1 && opacity >= SELECTED_OPACITY_THRESHOLD) {
-      firstSelected = k;
+  let selectedStartIndex = count;
+  if (selectionActive) {
+    for (let k = 0; k < count; k++) {
+      if (opacity[order[k]] >= SELECTED_OPACITY_THRESHOLD) {
+        selectedStartIndex = k;
+        break;
+      }
     }
   }
-
-  const selectedStartIndex = selectionActive && firstSelected !== -1 ? firstSelected : count;
-
   return { order, selectedStartIndex };
 }

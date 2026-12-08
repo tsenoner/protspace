@@ -13,7 +13,6 @@ export interface StagePointArrays {
   dataPositions: Float32Array;
   sizes: Float32Array;
   colors: Float32Array;
-  depths: Float32Array;
   labelCounts: Float32Array;
   shapes: Float32Array;
   predicted: Float32Array;
@@ -32,7 +31,7 @@ export interface StagePointArrays {
   /**
    * Set when the renderer applies the legend's hiding per record (a pass with
    * `hiddenRecords`): staging then writes each slot's record id here, and a slot
-   * with a record is staged with its opacity as if nothing were hidden.
+   * is staged with its opacity as if nothing were hidden.
    */
   recordIds?: Float32Array | null;
 }
@@ -47,7 +46,6 @@ export function createStageArrays(
     dataPositions: new Float32Array(capacity * 2),
     sizes: new Float32Array(capacity),
     colors: new Float32Array(capacity * 4),
-    depths: new Float32Array(capacity),
     labelCounts: new Float32Array(capacity),
     shapes: new Float32Array(capacity),
     predicted: new Float32Array(capacity),
@@ -57,8 +55,8 @@ export function createStageArrays(
 }
 
 /**
- * The channels a point's style is staged into: everything except position and
- * depth. `maxLabels` is an INPUT — the atlas stride {@link packPointStyle} clamps
+ * The channels a point's style is staged into: everything except position.
+ * `maxLabels` is an INPUT — the atlas stride {@link packPointStyle} clamps
  * against, not a channel it fills.
  */
 export type StagePointStyleArrays = Pick<

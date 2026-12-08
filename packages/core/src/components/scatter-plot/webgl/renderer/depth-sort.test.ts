@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sortIndicesByDepthDescending } from './depth-sort';
+import { MAX_DISTINCT_DEPTHS, sortIndicesByDepthDescending } from './depth-sort';
 import { seededRandom } from '../../../../test-support/seeded-random';
 
 describe('sortIndicesByDepthDescending', () => {
@@ -138,5 +138,47 @@ describe('sortIndicesByDepthDescending parity over random inputs', () => {
       if (withNaN) depths[Math.floor(next() * n)] = NaN;
       expect(sortedOrder(depths, n), `n = ${n}`).toEqual(comparatorOrder(depths, n));
     }
+  });
+});
+
+// ── the counting sort's limits ─────────────────────────────────
+
+describe('sortIndicesByDepthDescending around the distinct-depth limit', () => {
+  /** `distinct` values, each repeated, shuffled, so equal depths are spread apart. */
+  function spread(distinct: number, repeats: number, seed: number): Float32Array {
+    const next = seededRandom(seed);
+    const depths = new Float32Array(distinct * repeats);
+    for (let i = 0; i < depths.length; i++) depths[i] = (i % distinct) / distinct - 0.5;
+    for (let i = depths.length - 1; i > 0; i--) {
+      const j = Math.floor(next() * (i + 1));
+      [depths[i], depths[j]] = [depths[j], depths[i]];
+    }
+    return depths;
+  }
+
+  it.each([
+    ['at the limit (counting sort)', MAX_DISTINCT_DEPTHS],
+    ['one past it (radix sort)', MAX_DISTINCT_DEPTHS + 1],
+  ])('matches the comparator %s', (_name, distinct) => {
+    const depths = spread(distinct, 3, distinct);
+    expect(sortedOrder(depths, depths.length)).toEqual(comparatorOrder(depths, depths.length));
+  });
+
+  it('falls back on a NaN met after the table filled up', () => {
+    const depths = spread(MAX_DISTINCT_DEPTHS, 2, 7);
+    depths[depths.length - 1] = NaN;
+    expect(sortedOrder(depths, depths.length)).toEqual(comparatorOrder(depths, depths.length));
+  });
+
+  it('counts -0 and +0 as one depth, kept in slot order', () => {
+    const depths = new Float32Array([-0, 0.5, 0, -0, 0.5, 0]);
+    expect(sortedOrder(depths, 6)).toEqual([1, 4, 0, 2, 3, 5]);
+  });
+
+  it('keeps equal depths in slot order however far apart they are', () => {
+    const depths = new Float32Array(10000).fill(0.25);
+    for (let i = 0; i < depths.length; i += 3) depths[i] = 0.75;
+    const order = sortedOrder(depths, depths.length);
+    expect(order).toEqual(comparatorOrder(depths, depths.length));
   });
 });

@@ -126,7 +126,6 @@ precision highp float;
 layout(location = 0) in vec2 a_dataPosition;
 in float a_pointSize;
 in vec4 a_color;
-in float a_depth;
 in float a_labelCount;
 in float a_shape;
 in float a_predicted;
@@ -173,8 +172,8 @@ ${CAMERA_TO_CLIP_GLSL}
     labelCount = form.z;
   }
 
-  // Depth is computed per-point on the CPU (opacity + legend z-order tie-break)
-  gl_Position = vec4(clipSpace.x, -clipSpace.y, a_depth, 1.0);
+  // No depth: points are staged far -> near and drawn in that order, with the depth test off.
+  gl_Position = vec4(clipSpace.x, -clipSpace.y, 0.0, 1.0);
   gl_PointSize = clamp(pointSize * u_pointScale * u_dpr, 1.0, u_maxPointSize);
 
   // Convert sRGB input to linear RGB for proper blending

@@ -6,6 +6,7 @@ import {
   type VisualizationData,
 } from '@protspace/utils';
 import { decodeParquetBundle } from './utils/bundle';
+import { buildIdTable } from '../../utils/id-table';
 
 const BUNDLES = [
   './utils/__fixtures__/v2-sample.parquetbundle',
@@ -49,6 +50,24 @@ describe('decode worker dataset hash', () => {
     // A fresh id array misses the memo, so this hashes the received values again.
     const rehashed = { ...received.data, protein_ids: [...received.data.protein_ids] };
     expect(generateDatasetHash(rehashed)).toBe(mainThreadHash);
+  });
+});
+
+describe('decode worker id index', () => {
+  it('transfers the id index of a v3 bundle, which matches the received ids', async () => {
+    scope.postMessage.mockClear();
+    const path = './utils/__fixtures__/v3-sample.parquetbundle';
+    await scope.onmessage?.({ data: { type: 'decode-bundle', arrayBuffer: read(path) } });
+    const [message, transfer] = scope.postMessage.mock.calls[0] as [
+      { proteinIdTable: Int32Array; data: VisualizationData },
+      Transferable[],
+    ];
+    const sent = message.proteinIdTable;
+    expect(transfer).toContain(sent.buffer);
+    const received = structuredClone(message, { transfer });
+    // Moved, not copied: the worker's copy is detached.
+    expect(sent.byteLength).toBe(0);
+    expect(received.proteinIdTable).toEqual(buildIdTable(received.data.protein_ids));
   });
 });
 

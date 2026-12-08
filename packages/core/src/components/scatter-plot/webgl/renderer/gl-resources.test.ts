@@ -44,13 +44,12 @@ describe('GLResources', () => {
     const gl = makeGl();
     const res = new GLResources();
     res.createAll(gl);
-    expect(gl.createBuffer).toHaveBeenCalledTimes(10); // 7 attrib + record id + glide start + quad
+    expect(gl.createBuffer).toHaveBeenCalledTimes(9); // 6 attrib + record id + glide start + quad
     expect(gl.createVertexArray).toHaveBeenCalledTimes(0); // VAO built in createPointVAO, not here
     expect(gl.createTexture).toHaveBeenCalledTimes(1); // label colours
     expect(res.dataPositionBuffer).not.toBeNull();
     expect(res.sizeBuffer).not.toBeNull();
     expect(res.colorBuffer).not.toBeNull();
-    expect(res.depthBuffer).not.toBeNull();
     expect(res.labelCountBuffer).not.toBeNull();
     expect(res.shapeBuffer).not.toBeNull();
     expect(res.predictedBuffer).not.toBeNull();
@@ -68,7 +67,7 @@ describe('GLResources', () => {
     res.gammaCorrectionProgram = { k: 'gamma' } as unknown as WebGLProgram;
     res.pointVao = { k: 'vao' } as unknown as WebGLVertexArrayObject;
     res.deleteAll(gl);
-    expect(gl.deleteBuffer).toHaveBeenCalledTimes(10);
+    expect(gl.deleteBuffer).toHaveBeenCalledTimes(9);
     expect(gl.deleteTexture).toHaveBeenCalledTimes(1);
     expect(gl.deleteVertexArray).toHaveBeenCalledTimes(1);
     expect(gl.deleteProgram).toHaveBeenCalledTimes(2);
@@ -114,7 +113,6 @@ describe('GLResources', () => {
     expect(res.dataPositionBuffer).toBeNull();
     expect(res.sizeBuffer).toBeNull();
     expect(res.colorBuffer).toBeNull();
-    expect(res.depthBuffer).toBeNull();
     expect(res.labelCountBuffer).toBeNull();
     expect(res.shapeBuffer).toBeNull();
     expect(res.predictedBuffer).toBeNull();

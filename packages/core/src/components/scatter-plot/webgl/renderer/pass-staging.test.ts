@@ -2,7 +2,19 @@ import { describe, it, expect, vi } from 'vitest';
 import * as d3 from 'd3';
 import type { PlotData, PlotDataPoint } from '@protspace/utils';
 import type { ScalePair } from '../types';
-import { createPassScratch, restageStyles, stageInPaintOrder } from './pass-staging';
+import {
+  STAGED_COLORS,
+  STAGED_FORMS,
+  STAGED_POSITIONS,
+  STAGED_PREDICTED,
+  STAGED_RECORDS,
+  createPassScratch,
+  gatherInPaintOrder,
+  packRecords,
+  stageInPaintOrder,
+} from './pass-staging';
+import { bucketDepthsDescending, sortIndicesByDepthDescending } from './depth-sort';
+import { collectStagedRecords, createRecordTally } from './record-style-table';
 import { createStageArrays } from './stage-point';
 import {
   referenceRestage,
@@ -119,13 +131,207 @@ describe('staging through a pass over the getters', () => {
       ...perPointGetters(7),
       getColors: () => ['#ffffff', '#000000'],
     };
-    // A restage leaves positions, depths and unused texels as the stage left them.
+    // A restage leaves positions and unused texels as the stage left them.
     const expected = stageArrays(n);
     expected.dataPositions.set(staged.dataPositions);
-    expected.depths.set(staged.depths);
     expected.labelColorData!.set(staged.labelColorData!);
     referenceRestage(restyled, pd, order, n, expected);
-    restageStyles(staged, restyled.createStylePass(), scratch, order, pd, n, n);
+    const pass = restyled.createStylePass();
+    pass.resolve(pd, n, scratch);
+    gatherInPaintOrder(staged, scratch, packRecords(pass.records, staged), order, n, {
+      buckets: null,
+      positions: null,
+      selectionActive: false,
+      tally: null,
+    });
     expect(staged).toEqual(expected);
+  });
+});
+
+/** Resolve `style` over `pd` and sort it as the live renderer does. */
+function resolveAndSort(style: ReferenceStyle, pd: PlotData, target = stageArrays(pd.length)) {
+  const n = pd.length;
+  const scratch = createPassScratch(n);
+  const pass = style.createStylePass();
+  pass.resolve(pd, n, scratch);
+  const order = new Uint32Array(n);
+  sortIndicesByDepthDescending(order, scratch.depth, n, scratch.sortScratch);
+  return { scratch, order, packed: packRecords(pass.records, target) };
+}
+
+describe('gathering in paint order', () => {
+  it.each(['sorted', 'bucketed'] as const)(
+    'writes every slot as the reference stages it, with the selection cut (%s)',
+    (mode) => {
+      const style = perPointGetters();
+      for (const n of [300, 3000]) {
+        const pd = plotData(n);
+        const expected = stageArrays(n);
+        const reference = referenceStage(style, pd, scales, n, true, expected);
+
+        const staged = stageArrays(n);
+        const { scratch, order, packed } = resolveAndSort(style, pd, staged);
+        const next =
+          mode === 'bucketed'
+            ? bucketDepthsDescending(scratch.depth, n, scratch.sortScratch)!
+            : null;
+        if (next) order.fill(0);
+        const gathered = gatherInPaintOrder(staged, scratch, packed, order, n, {
+          buckets: next && { ids: scratch.sortScratch, next },
+          positions: { pd, scales },
+          selectionActive: true,
+          tally: null,
+        });
+
+        expect(Array.from(order)).toEqual(Array.from(reference.order));
+        expect(gathered.selectedStartIndex).toBe(reference.cut);
+        expect(staged).toEqual(expected);
+        expect(gathered.visibleCount).toBe(Array.from(order).filter((s) => s % 4 !== 3).length);
+        expect(gathered.changed).toBe(
+          STAGED_POSITIONS | STAGED_COLORS | STAGED_FORMS | STAGED_PREDICTED,
+        );
+      }
+    },
+  );
+
+  it('writes from depth buckets exactly what it writes in the sorted order, table or not', () => {
+    const n = 2000;
+    const pd = plotData(n);
+    const codes = { values: [], rows: {}, count: 12 };
+    const styles = [perPointGetters(), { ...perPointGetters(9), getColors: () => ['#abcdef'] }];
+    for (const table of [false, true]) {
+      // Each restages over what the one before staged, so it compares as it writes.
+      const sorted = { ...stageArrays(n), recordIds: table ? new Float32Array(n) : null };
+      const bucketed = { ...stageArrays(n), recordIds: table ? new Float32Array(n) : null };
+      const order = new Uint32Array(n);
+      for (const [step, style] of [...styles, ...styles].entries()) {
+        const a = resolveAndSort(style, pd, sorted);
+        const tallyA = table ? createRecordTally(codes) : null;
+        const fromSort = gatherInPaintOrder(sorted, a.scratch, a.packed, a.order, n, {
+          buckets: null,
+          positions: { pd, scales },
+          selectionActive: step % 2 === 0,
+          tally: tallyA,
+        });
+        const b = resolveAndSort(style, pd, bucketed);
+        const next = bucketDepthsDescending(b.scratch.depth, n, b.scratch.sortScratch)!;
+        const tallyB = table ? createRecordTally(codes) : null;
+        const fromBuckets = gatherInPaintOrder(bucketed, b.scratch, b.packed, order, n, {
+          buckets: { ids: b.scratch.sortScratch, next },
+          positions: { pd, scales },
+          selectionActive: step % 2 === 0,
+          tally: tallyB,
+        });
+        expect(Array.from(order)).toEqual(Array.from(a.order));
+        expect(fromBuckets).toEqual(fromSort);
+        expect(bucketed).toEqual(sorted);
+        expect(tallyB).toEqual(tallyA);
+      }
+    }
+  });
+
+  it('cuts at the end with no selection, and with no slot at selected opacity', () => {
+    const n = 200;
+    const pd = plotData(n);
+    const faint = { ...perPointGetters(), getOpacity: () => 0.5 };
+    for (const [style, selectionActive] of [
+      [perPointGetters(), false],
+      [faint, true],
+    ] as const) {
+      const staged = stageArrays(n);
+      const { scratch, order, packed } = resolveAndSort(style, pd, staged);
+      const options = {
+        buckets: null,
+        positions: null,
+        selectionActive,
+        tally: null,
+      };
+      expect(
+        gatherInPaintOrder(staged, scratch, packed, order, n, options).selectedStartIndex,
+      ).toBe(n);
+    }
+  });
+
+  it('reports only the arrays a restage changed', () => {
+    const n = 500;
+    const pd = plotData(n);
+    const staged = stageArrays(n);
+    const restage = (style: ReferenceStyle) => {
+      const { scratch, order, packed } = resolveAndSort(style, pd, staged);
+      const options = {
+        buckets: null,
+        positions: null,
+        selectionActive: false,
+        tally: null,
+      };
+      return gatherInPaintOrder(staged, scratch, packed, order, n, options).changed;
+    };
+    restage(perPointGetters());
+
+    // The same again changes nothing.
+    expect(restage(perPointGetters())).toBe(0);
+    // One colour for all changes the colours, and the label counts with them.
+    const recoloured = { ...perPointGetters(), getColors: () => ['#ffffff'] };
+    expect(restage(recoloured)).toBe(STAGED_COLORS | STAGED_FORMS);
+    // A new point size changes the forms alone.
+    expect(restage({ ...recoloured, getPointSize: () => 30 })).toBe(STAGED_FORMS);
+    // A new EAT flag for every point, which keeps the order, the flags alone.
+    const uniform = {
+      ...recoloured,
+      getPointSize: () => 30,
+      getOpacity: () => 1,
+      getDepth: () => 0,
+      isPredicted: () => false,
+    };
+    restage(uniform);
+    expect(restage({ ...uniform, isPredicted: () => true })).toBe(STAGED_PREDICTED);
+  });
+
+  it('writes only the record id, unhidden alpha and EAT flag through a record table', () => {
+    const n = 400;
+    const pd = plotData(n);
+    const style = perPointGetters();
+    const staged = { ...stageArrays(n), recordIds: new Float32Array(n) };
+    const { scratch, order, packed } = resolveAndSort(style, pd, staged);
+    const codes = { values: [], rows: {}, count: 12 };
+    const tally = createRecordTally(codes);
+    const before = stageArrays(n);
+    const { changed, visibleCount } = gatherInPaintOrder(staged, scratch, packed, order, n, {
+      buckets: null,
+      positions: { pd, scales },
+      selectionActive: false,
+      tally,
+    });
+
+    expect(changed).toBe(STAGED_POSITIONS | STAGED_COLORS | STAGED_PREDICTED | STAGED_RECORDS);
+    expect(visibleCount).toBe(Array.from(order).filter((s) => s % 4 !== 3).length);
+    for (let k = 0; k < n; k++) {
+      const s = order[k];
+      expect(staged.recordIds[k]).toBe(scratch.record[s]);
+      expect(staged.colors[k * 4 + 3]).toBe(Math.fround(scratch.opacity[s]));
+      expect(staged.predicted[k]).toBe(scratch.predicted[s]);
+      // Colour, size, shape and label count are the table's: left as they were.
+      expect(Array.from(staged.colors.subarray(k * 4, k * 4 + 3))).toEqual([0, 0, 0]);
+    }
+    expect(staged.sizes).toEqual(before.sizes);
+    expect(staged.shapes).toEqual(before.shapes);
+    expect(staged.labelCounts).toEqual(before.labelCounts);
+
+    // The tally is what counting the staged slots afresh gives.
+    const counted = collectStagedRecords(codes, staged.recordIds, staged.colors, n, [])!;
+    expect(tally.named).toBe(true);
+    expect(tally.drawn).toEqual(counted.drawn);
+    expect(tally.firstDrawn).toEqual(counted.firstDrawn);
+    expect(tally.selectedTier).toEqual(counted.selectedTier);
+
+    // A record the codes do not name keeps no table.
+    const few = createRecordTally({ ...codes, count: 5 });
+    gatherInPaintOrder(staged, scratch, packed, order, n, {
+      buckets: null,
+      positions: null,
+      selectionActive: false,
+      tally: few,
+    });
+    expect(few.named).toBe(false);
   });
 });

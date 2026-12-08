@@ -13,6 +13,7 @@ import {
   makeRenderer as makeBaseRenderer,
   markAllocations,
   realAtlasAllocations,
+  styleGetters,
 } from './test-support/renderer-fixture';
 
 /**
@@ -74,14 +75,25 @@ describe('WebGLRenderer upload accounting', () => {
   });
 
   it('uploads again when the styling really does change', () => {
-    const { renderer } = makeRenderer();
+    let size = 9;
+    const { renderer } = makeBaseRenderer({
+      maxTextureSize: 8192,
+      style: { ...styleGetters(), getPointSize: () => size },
+    });
     const pd = plotData(50_000);
     renderer.render(pd);
     const afterFirst = renderer.uploadedBytesTotal;
 
+    // A restyle that changes nothing staged uploads no vertex buffer.
     renderer.invalidateStyleCache();
     renderer.render(pd);
-    expect(renderer.uploadedBytesTotal).toBeGreaterThan(afterFirst);
+    expect(renderer.uploadedBytesTotal).toBe(afterFirst);
+
+    size = 20;
+    renderer.invalidateStyleCache();
+    renderer.render(pd);
+    // Sizes, shapes and label counts: 12 bytes a point, and nothing else.
+    expect(renderer.uploadedBytesTotal - afterFirst).toBe(50_000 * 12);
   });
 });
 

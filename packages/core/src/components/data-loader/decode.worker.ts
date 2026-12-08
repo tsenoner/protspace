@@ -40,7 +40,7 @@ ctx.onmessage = async (event: MessageEvent<DecodeRequest>) => {
     const legacyDatasetHash = generateLegacyDatasetHash(decoded.data);
     ctx.postMessage(
       { type: 'decode-result', ok: true, ...decoded, datasetHash, legacyDatasetHash },
-      collectTransferables(decoded.data),
+      collectTransferables(decoded.data, decoded.proteinIdTable),
     );
   } catch (error) {
     postError(error, false);

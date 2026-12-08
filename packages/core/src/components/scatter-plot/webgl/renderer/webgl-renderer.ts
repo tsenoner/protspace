@@ -47,11 +47,17 @@ import { resolvePointLocations } from './point-locations';
 import { setupAttributes } from './point-attributes';
 import { composePaintDepth } from '../../paint-depth';
 import {
+  STAGED_COLORS,
+  STAGED_FORMS,
+  STAGED_POSITIONS,
+  STAGED_PREDICTED,
+  STAGED_RECORDS,
   createPassScratch,
-  restageStyles,
-  stageInPaintOrder,
+  gatherInPaintOrder,
+  packRecords,
   stagePositions,
 } from './pass-staging';
+import { bucketDepthsDescending, sortIndicesWithoutBuckets } from './depth-sort';
 import { RecordStyleTable, markedFirstDrawn, shownSlotCount } from './record-style-table';
 import { planRendererCapacity, shouldReplanCapacityResource } from './capacity-planner';
 import { createLinearFramebuffer, destroyFramebuffer } from './framebuffer';
@@ -105,7 +111,7 @@ import {
 } from '../../scatter-plot.events';
 import { ContextLossController } from './context-loss-controller';
 import { ExportRenderer } from './export-renderer';
-import { perfCounters } from '../../../../utils/perf-counters';
+import { perfCounters, stagePhase } from '../../../../utils/perf-counters';
 import { NEUTRAL_VALUE_COLOR } from '../../config';
 import {
   POINT_VERTEX_SHADER,
@@ -293,6 +299,13 @@ export class WebGLRenderer {
   // into `sortedDataRef` (the PlotData from the last full rebuild). `passScratch` holds what
   // a style pass resolves per slot (opacity, depth, style record), indexed by ORIGINAL slot.
   private sortOrder = new Uint32Array(0);
+  /** Each staged slot's paint depth when it was sorted, by slot. CPU only. */
+  private stagedDepths = new Float32Array(0);
+  /**
+   * The `STAGED_*` bits of the staged arrays that differ from their buffers,
+   * cleared by the upload. Staging writes only what changed, so it says what to upload.
+   */
+  private stagedChanges = 0;
   private passScratch = createPassScratch(0);
   private sortedDataRef: PlotData | null = null;
 
@@ -1260,7 +1273,6 @@ export class WebGLRenderer {
         dataPosition: this.resources.dataPositionBuffer,
         size: this.resources.sizeBuffer,
         color: this.resources.colorBuffer,
-        depth: this.resources.depthBuffer,
         labelCount: this.resources.labelCountBuffer,
         shape: this.resources.shapeBuffer,
         predicted: this.resources.predictedBuffer,
@@ -1460,6 +1472,12 @@ export class WebGLRenderer {
    * Stage every point of `pd` in paint order, through `scales`, and glide there
    * if `glide` asks it to or a glide is in flight. True when the glide's start
    * positions changed.
+   *
+   * Three passes over the points: resolve their styles, number their paint
+   * depths, then write each slot where the paint order puts it (see
+   * `gatherInPaintOrder`). Only what differs from what is staged is written and
+   * uploaded: through the record table, the positions when the order or the
+   * scales moved them, the record ids, and the alpha and EAT flag if they moved.
    */
   private resortPoints(pd: PlotData, scales: ScalePair, glide: boolean): boolean {
     this.visibleCount = 0;
@@ -1478,42 +1496,72 @@ export class WebGLRenderer {
             count,
           )
         : null;
+    let phase = perfCounters ? performance.now() : 0;
     // Hidden points (opacity=0) are staged too, so sort order is preserved across
     // visibility toggles, enabling the fast color-only update path instead of a
     // full rebuild + re-sort. Shared with the export path, which stages the same
     // painter order and selection cut.
     const pass = this.style.createStylePass();
-    const table = this.recordTable.prepare(
-      pass,
+    const { packed, tally } = this.resolveStyles(pass, pd, count);
+    phase = stagePhase('Resolve', phase);
+
+    // Few distinct depths number into buckets the gather writes the order from;
+    // past that the order is sorted first, and the gather writes in it.
+    const { depth, sortScratch } = this.passScratch;
+    const next = bucketDepthsDescending(depth, count, sortScratch);
+    if (!next) sortIndicesWithoutBuckets(this.sortOrder, depth, count, sortScratch);
+    this.stagedDepths.set(depth.subarray(0, count));
+    phase = stagePhase('Sort', phase);
+
+    const gathered = gatherInPaintOrder(
       this.stageArrays,
-      this.labelAtlasActive,
-      this.maxTextureSize,
-    );
-    const staged = stageInPaintOrder(
-      this.stageArrays,
-      pass,
       this.passScratch,
+      packed,
       this.sortOrder,
-      pd,
-      scales,
       count,
-      this.selectionActive,
+      {
+        buckets: next && { ids: sortScratch, next },
+        positions: { pd, scales },
+        selectionActive: this.selectionActive,
+        tally,
+      },
     );
-    this.selectedStartIndex = staged.selectedStartIndex;
-    this.visibleCount = staged.visibleCount;
+    this.stagedChanges |= gathered.changed;
+    this.selectedStartIndex = gathered.selectedStartIndex;
+    this.visibleCount = gathered.visibleCount;
+    if (this.recordTable.keep(pass, tally, packed, this.stageArrays, count)) {
+      this.stagedChanges |= STAGED_COLORS | STAGED_FORMS;
+    }
+    stagePhase('Gather', phase);
 
     const glideMoved = this.glide.afterResort(glideStart, glide, this.sortOrder, count);
 
     // Cache the PlotData reference so a restyle can index it via sortOrder.
     this.sortedDataRef = pd;
     this.stagedOrderStale = false;
-    this.recordTable.keep(pass, table, staged.packed, this.stageArrays.colors, count);
     this.currentPointCount = count;
     // Staged through these scales, so drawn as they are: a glide carried by the
     // second stage a render may run (see render()) reads this.
     this.stagedScales = snapshotScales(scales);
     this.positionRescale = IDENTITY_RESCALE;
     return glideMoved;
+  }
+
+  /**
+   * Resolve `pass` over the first `count` slots of `pd` into the pass scratch,
+   * pack its records, and say whether the points draw through the record table,
+   * with the tally staging fills for it.
+   */
+  private resolveStyles(pass: PointStylePass, pd: PlotData, count: number) {
+    pass.resolve(pd, count, this.passScratch);
+    const packed = packRecords(pass.records, this.stageArrays);
+    const tally = this.recordTable.prepare(
+      pass,
+      this.stageArrays,
+      this.labelAtlasActive,
+      this.maxTextureSize,
+    );
+    return { packed, tally };
   }
 
   /**
@@ -1549,6 +1597,7 @@ export class WebGLRenderer {
       count,
     );
     stagePositions(dataPositions, this.sortOrder, pd, scales, count);
+    this.stagedChanges |= STAGED_POSITIONS;
     const glideMoved = this.glide.afterResort(glideStart, glide, this.sortOrder, count);
     this.sortedDataRef = pd;
     this.stagedScales = snapshotScales(scales);
@@ -1559,7 +1608,7 @@ export class WebGLRenderer {
   /**
    * Color-only update: no reordering needed, just update color/shape buffers.
    * Iterate via sortOrder into sortedDataRef to match the buffer order from the last
-   * rebuild. Positions and depths are unchanged from that rebuild.
+   * rebuild. Positions, depths and the selection cut are unchanged from that rebuild.
    */
   private restylePoints(pd: PlotData): void {
     this.visibleCount = 0;
@@ -1569,27 +1618,27 @@ export class WebGLRenderer {
       return;
     }
     const count = Math.min(this.currentPointCount, pd.length);
+    let phase = perfCounters ? performance.now() : 0;
     const pass = this.style.createStylePass();
-    const table = this.recordTable.prepare(
-      pass,
+    // The count that rebuild staged, so every slot sortOrder holds is resolved.
+    const { packed, tally } = this.resolveStyles(pass, src, src.length);
+    phase = stagePhase('Resolve', phase);
+    const gathered = gatherInPaintOrder(
       this.stageArrays,
-      this.labelAtlasActive,
-      this.maxTextureSize,
-    );
-    const { packed, visibleCount } = restageStyles(
-      this.stageArrays,
-      pass,
       this.passScratch,
+      packed,
       this.sortOrder,
-      src,
-      // The count that rebuild staged, so every slot sortOrder holds is resolved.
-      src.length,
       count,
+      { buckets: null, positions: null, selectionActive: false, tally },
     );
-    this.visibleCount = visibleCount;
+    this.stagedChanges |= gathered.changed;
+    this.visibleCount = gathered.visibleCount;
     this.stagedOrderStale = this.orderOutOfDate(count);
-    this.recordTable.keep(pass, table, packed, this.stageArrays.colors, count);
+    if (this.recordTable.keep(pass, tally, packed, this.stageArrays, count)) {
+      this.stagedChanges |= STAGED_COLORS | STAGED_FORMS;
+    }
     this.currentPointCount = count;
+    stagePhase('Gather', phase);
   }
 
   /**
@@ -1608,41 +1657,45 @@ export class WebGLRenderer {
     if (allocating) drainGlErrors(gl);
 
     gl.bindVertexArray(this.resources.pointVao);
+    const phase = perfCounters ? performance.now() : 0;
 
-    const { dataPositions, sizes, colors, depths, labelCounts, shapes, predicted } =
-      this.stageArrays;
+    const { dataPositions, sizes, colors, labelCounts, shapes, predicted } = this.stageArrays;
     if (plan === 'reposition') {
       // Only the positions moved: every other buffer, and the table, hold as uploaded.
       this.updateBuffer(gl, this.resources.dataPositionBuffer, dataPositions, count * 2);
+      this.stagedChanges &= ~STAGED_POSITIONS;
       if (glideMoved) this.syncMorphAttribute(gl);
+      stagePhase('Upload', phase);
       return;
-    }
-    // Only a re-sort moves points between slots, so only it changes positions and
-    // paint depths; a restyle keeps both as staged.
-    if (plan === 'resort') {
-      this.updateBuffer(gl, this.resources.dataPositionBuffer, dataPositions, count * 2);
-      this.updateBuffer(gl, this.resources.depthBuffer, depths, count);
     }
     if (glideMoved) this.syncMorphAttribute(gl);
 
-    // Both plans rewrite every style array AND the atlas: a re-sort into the new
-    // slot order, a restyle in place.
-    // Before the colours: if the table cannot be uploaded, they take the hiding back.
-    this.uploadedBytes += this.recordTable.upload(gl, colors, count);
-    const table = !!this.recordTable.staged;
-    // Only read through a table, but the attribute needs its storage regardless.
-    if (allocating || table) {
+    // Before the styles: if the table cannot be uploaded, they take its styles back.
+    const { bytes, dropped } = this.recordTable.upload(gl, this.stageArrays, count);
+    this.uploadedBytes += bytes;
+    if (dropped) this.stagedChanges |= STAGED_COLORS | STAGED_FORMS;
+    // Staging wrote only what changed; the first upload of a capacity allocates every
+    // buffer. Through a table the shaders read colour, size, shape and label count from
+    // the record's texels, so staging leaves the per-point copies as they were.
+    const changed = allocating ? ~0 : this.stagedChanges;
+    if (changed & STAGED_POSITIONS) {
+      this.updateBuffer(gl, this.resources.dataPositionBuffer, dataPositions, count * 2);
+    }
+    if (changed & STAGED_RECORDS) {
       this.updateBuffer(gl, this.resources.recordBuffer, this.recordTable.ids, count);
     }
-    // Through a table the shaders read size, shape and label count from the
-    // record's texels, so the per-point copies only need their storage.
-    if (allocating || !table) {
+    if (changed & STAGED_FORMS) {
       this.updateBuffer(gl, this.resources.sizeBuffer, sizes, count);
       this.updateBuffer(gl, this.resources.labelCountBuffer, labelCounts, count);
       this.updateBuffer(gl, this.resources.shapeBuffer, shapes, count);
     }
-    this.updateBuffer(gl, this.resources.colorBuffer, colors, count * 4);
-    this.updateBuffer(gl, this.resources.predictedBuffer, predicted, count);
+    if (changed & STAGED_COLORS) {
+      this.updateBuffer(gl, this.resources.colorBuffer, colors, count * 4);
+    }
+    if (changed & STAGED_PREDICTED) {
+      this.updateBuffer(gl, this.resources.predictedBuffer, predicted, count);
+    }
+    stagePhase('Upload', phase);
 
     // One error check per capacity change, on the allocating (bufferData) path
     // only — never on bufferSubData, so never per frame. It runs BEFORE any
@@ -1669,6 +1722,7 @@ export class WebGLRenderer {
       return;
     }
 
+    this.stagedChanges = 0;
     if (allocating) this.markTexture.allocate(gl, this.capacity, this.maxTextureSize);
     this.uploadLabelAtlas(gl);
 
@@ -1755,9 +1809,10 @@ export class WebGLRenderer {
    */
   private orderOutOfDate(count: number): boolean {
     const { depth } = this.passScratch;
-    const { depths } = this.stageArrays;
+    const depths = this.stagedDepths;
     for (let k = 0; k < count; k++) {
-      if (depth[this.sortOrder[k]] !== depths[k]) return true;
+      const slot = this.sortOrder[k];
+      if (depth[slot] !== depths[slot]) return true;
     }
     return false;
   }
@@ -1768,14 +1823,15 @@ export class WebGLRenderer {
    * would leave on screen.
    */
   private stagedDepthsMoved(pd: PlotData): boolean {
-    const { depths } = this.stageArrays;
+    const depths = this.stagedDepths;
     const n = Math.min(100, this.currentPointCount);
     for (let k = 0; k < n; k++) {
-      const sp = this.pointAt(pd, this.sortOrder[k]);
+      const slot = this.sortOrder[k];
+      const sp = this.pointAt(pd, slot);
       const opacity = this.style.getOpacity(sp);
       if (opacity === 0) continue;
       const depth = composePaintDepth(this.style.getDepth(sp), opacity, this.style.isPredicted(sp));
-      if (Math.abs(depth - depths[k]) > 1e-6) return true;
+      if (Math.abs(depth - depths[slot]) > 1e-6) return true;
     }
     return false;
   }
@@ -2000,6 +2056,7 @@ export class WebGLRenderer {
     );
     this.recordTable.resize(nextCapacity);
     this.sortOrder = new Uint32Array(nextCapacity);
+    this.stagedDepths = new Float32Array(nextCapacity);
     this.passScratch = createPassScratch(nextCapacity);
     // The atlas is NOT touched here: its geometry depends on the device texture
     // limit, so `syncLabelAtlas` owns it and decides on this same populate pass

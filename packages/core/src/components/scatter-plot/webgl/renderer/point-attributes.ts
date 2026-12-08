@@ -10,12 +10,11 @@ interface PointAttributeSpec<K> {
   size: number; // components per vertex
 }
 
-/** Single source of truth for the seven point attributes both draws wire (order + component count). */
+/** Single source of truth for the six point attributes both draws wire (order + component count). */
 export const POINT_ATTRIBUTE_LAYOUT: readonly PointAttributeSpec<PointAttribKey>[] = [
   { key: 'dataPosition', size: 2 },
   { key: 'size', size: 1 },
   { key: 'color', size: 4 },
-  { key: 'depth', size: 1 },
   { key: 'labelCount', size: 1 },
   { key: 'shape', size: 1 },
   { key: 'predicted', size: 1 },

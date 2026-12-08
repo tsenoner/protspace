@@ -72,7 +72,6 @@ export function referenceStage(
     target.dataPositions[k * 2] = scales.x(pd.xs[slot]);
     target.dataPositions[k * 2 + 1] = scales.y(pd.ys[slot]);
     stagePointStyle(target, k, p, opacity, style);
-    target.depths[k] = depths[slot];
     if (selectionActive && firstSelected === -1 && opacity >= 0.99) firstSelected = k;
   }
   return { order, cut: selectionActive && firstSelected !== -1 ? firstSelected : count };

@@ -286,7 +286,8 @@ export class PointStyleState {
   /**
    * Build the protein id index of a new dataset while the main thread is idle,
    * so neither the first render nor the first selection waits for it (~22 ms
-   * and 4 MB at 573K). If an id repeats, tell the host.
+   * and 4 MB at 573K). If an id repeats, tell the host. Ids the loader indexed
+   * already have theirs, so this costs them nothing.
    */
   scheduleIdIndex() {
     this._cancelIdIndex?.();

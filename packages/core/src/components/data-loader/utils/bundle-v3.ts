@@ -58,6 +58,7 @@ import {
   type VisualizationData,
 } from '@protspace/utils';
 import { assertValidParquetMagic } from './validation';
+import { indexIds } from '../../../utils/id-table';
 import { MAX_DRAWABLE_POINTS } from '../../scatter-plot/webgl/renderer/device-limits';
 import { extractSettings, extractStatistics, type BundleParts } from './bundle-parts';
 import { V3_COMPRESSORS, V3_PARSERS } from './fast-decoders';
@@ -329,60 +330,35 @@ function writeChunk(
 /**
  * Refuse a repeated protein id. Selection, isolation, search and export all key a protein
  * by its id, so two rows sharing one would act as one protein; the format forbids it and
- * Python's encoder never writes it.
+ * Python's encoder never writes it. Returns the ids' index, built by the same pass, so the
+ * scatter plot need not build it again; null when the ids defeated the hash table.
  */
-function assertUniqueIds(ids: readonly string[]): void {
-  const repeated = findRepeatedId(ids);
+function indexUniqueIds(ids: readonly string[]): Int32Array | null {
+  const { table, repeated } = indexProteinIds(ids);
   if (repeated !== null) {
     throw new Error(`v3 bundle protein id "${repeated}" appears more than once`);
   }
+  return table;
 }
 
-/** Probes per id, on average, after which {@link findRepeatedId} abandons its hash table. */
+/** Probes per id, on average, after which {@link indexProteinIds} abandons its hash table. */
 const MAX_PROBES_PER_ID = 8;
 
 /**
- * The first id that repeats an earlier one (scanning in row order), or `null`.
- *
- * Strictly ascending ids cannot repeat, so a sorted file is cleared by one pass of
- * comparisons. Anything else goes through an open-addressing table of row indices, at
- * most half full and keyed by an FNV-1a hash of the id's UTF-16 code units: several times
- * faster than a `Set` of half a million freshly decoded strings. A slot match is
- * confirmed by comparing the strings, so a hash collision is never taken for a
- * duplicate. Ids that collide so often (a hostile file can choose them) that the probes
- * exceed `probesPerId` per id are checked with a `Set` instead, rather than left to
- * degrade towards quadratic time.
+ * The ids' index (`indexIds`, the table the scatter plot looks ids up in) and the first id
+ * that repeats an earlier one, scanning in row order: one of the two is null. Several
+ * times faster than a `Set` of freshly decoded strings, and the table is needed anyway.
+ * Ids that collide so often (a hostile file can choose them) that the probes exceed
+ * `probesPerId` per id are checked with a `Set` instead, rather than left to degrade
+ * towards quadratic time; they get no table (`table` null and `repeated` null).
  */
-export function findRepeatedId(
+export function indexProteinIds(
   ids: readonly string[],
   probesPerId = MAX_PROBES_PER_ID,
-): string | null {
-  let sorted = 1;
-  while (sorted < ids.length && ids[sorted - 1] < ids[sorted]) sorted++;
-  if (sorted >= ids.length) return null;
-
-  let capacity = 1;
-  while (capacity < ids.length * 2) capacity *= 2;
-  const mask = capacity - 1;
-  const table = new Int32Array(capacity); // row index + 1; 0 is an empty slot
-  let probeBudget = ids.length * probesPerId;
-  for (let row = 0; row < ids.length; row++) {
-    const id = ids[row];
-    let hash = 0x811c9dc5;
-    for (let c = 0; c < id.length; c++) hash = Math.imul(hash ^ id.charCodeAt(c), 0x01000193);
-    let slot = (hash ^ (hash >>> 15)) & mask;
-    for (;;) {
-      const entry = table[slot];
-      if (entry === 0) {
-        table[slot] = row + 1;
-        break;
-      }
-      if (ids[entry - 1] === id) return id;
-      if (--probeBudget < 0) return repeatedIdBySet(ids);
-      slot = (slot + 1) & mask;
-    }
-  }
-  return null;
+): { table: Int32Array | null; repeated: string | null } {
+  const indexed = indexIds(ids, ids.length * probesPerId);
+  if (indexed.table || indexed.repeated !== null) return indexed;
+  return { table: null, repeated: repeatedIdBySet(ids) };
 }
 
 /** The first id that repeats an earlier one, or `null`. */
@@ -978,6 +954,7 @@ export async function readV3Bundle(
   data: VisualizationData;
   settings: BundleSettings | null;
   unplacedProteinCount: number;
+  proteinIdTable: Int32Array | null;
 }> {
   const [, part2, , part4, part5] = parts;
   // The three large parts are released as soon as they are decoded.
@@ -1010,7 +987,7 @@ export async function readV3Bundle(
   const columns = await readAnnotationColumns(part1, metadata, manifest, numRows);
   part1 = null;
   const protein_ids = columns.get(manifest.idColumn) as string[];
-  assertUniqueIds(protein_ids);
+  const idTable = indexUniqueIds(protein_ids);
 
   const projectionsMetadata = (await parquetReadObjects({ file: part2 })) as Rows;
   const projections = await readProjections(
@@ -1139,5 +1116,10 @@ export async function readV3Bundle(
     settings: part4 ? await extractSettings(part4) : null,
     // Part 1 rows the protein set left out: the file keeps them, an export from here does not.
     unplacedProteinCount: numRows - data.protein_ids.length,
+    // Built over part 1's ids; the placed ones, if fewer, are indexed again (still unique).
+    proteinIdTable:
+      idTable && rowsDropped
+        ? indexIds(data.protein_ids, data.protein_ids.length * MAX_PROBES_PER_ID).table
+        : idTable,
   };
 }
