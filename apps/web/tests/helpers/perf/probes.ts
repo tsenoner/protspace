@@ -26,8 +26,16 @@ export const CORE_COUNTERS = [
   'legendRebuild',
   'morphFrame',
 ] as const;
-/** Every key of core's counters object: the counts, re-stage time, points last drawn. */
-export const CORE_KEYS = [...CORE_COUNTERS, 'restageMs', 'drawn'] as const;
+/** Every key of core's counters object: the counts, re-stage time and its parts, points last drawn. */
+export const CORE_KEYS = [
+  ...CORE_COUNTERS,
+  'restageMs',
+  'stageResolveMs',
+  'stageSortMs',
+  'stageGatherMs',
+  'stageUploadMs',
+  'drawn',
+] as const;
 /** The counts of the GL wrappers below. */
 export const GL_COUNTERS = ['glIs', 'glSync', 'bufferBytes'] as const;
 export type CountKey = (typeof CORE_COUNTERS)[number] | (typeof GL_COUNTERS)[number];
