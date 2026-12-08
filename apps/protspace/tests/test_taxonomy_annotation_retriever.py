@@ -3,6 +3,7 @@
 Unit tests mock the UniProt Taxonomy API. Integration tests hit the real API.
 """
 
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -570,17 +571,45 @@ class TestRootIsTheTopOfTheLineage:
         assert annotations == {"root": "", "species": ""}
 
 
+@pytest.fixture
+def fetch_live(caplog):
+    """Fetch from the live API, failing first if a request did not get through.
+
+    A failed batch is filled with empty values, so without this check an
+    outage fails the value asserts (``'' == 'cellular organisms'``) and reads
+    as a change in UniProt's data. The error the retriever logged goes in the
+    message, so the failure summary names the cause.
+    """
+
+    def fetch(taxon_ids, annotations):
+        retriever = TaxonomyAnnotationRetriever(
+            taxon_ids=taxon_ids, annotations=annotations
+        )
+        result = retriever.fetch_annotations()
+        if retriever.failed_batch_count:
+            errors = "; ".join(
+                record.getMessage()
+                for record in caplog.records
+                if record.levelno >= logging.ERROR
+            )
+            pytest.fail(
+                f"UniProt Taxonomy API request failed, so no value was checked: "
+                f"{errors or 'no error logged'}",
+                pytrace=False,
+            )
+        return result
+
+    return fetch
+
+
 @pytest.mark.slow
 @pytest.mark.integration
 class TestTaxonomyRetrieverIntegration:
     """Integration tests hitting the real UniProt Taxonomy API."""
 
-    def test_bacteria_taxonomy(self):
+    def test_bacteria_taxonomy(self, fetch_live):
         """Test bacterial taxonomy (E. coli)."""
-        retriever = TaxonomyAnnotationRetriever(
-            taxon_ids=[511145], annotations=TAXONOMY_ANNOTATIONS
-        )
-        result = retriever.fetch_annotations()
+        result = fetch_live([511145], TAXONOMY_ANNOTATIONS)
 
         annotations = result[511145]["annotations"]
         assert annotations["root"] == "cellular organisms"
@@ -588,36 +617,27 @@ class TestTaxonomyRetrieverIntegration:
         assert annotations["genus"] == "Escherichia"
         assert annotations["species"] == "Escherichia coli"
 
-    def test_human_species(self):
+    def test_human_species(self, fetch_live):
         """Test species-rank taxon (Human)."""
-        retriever = TaxonomyAnnotationRetriever(
-            taxon_ids=[9606], annotations=TAXONOMY_ANNOTATIONS
-        )
-        result = retriever.fetch_annotations()
+        result = fetch_live([9606], TAXONOMY_ANNOTATIONS)
 
         annotations = result[9606]["annotations"]
         assert annotations["species"] == "Homo sapiens"
         assert annotations["genus"] == "Homo"
 
-    def test_virus_taxonomy(self):
+    def test_virus_taxonomy(self, fetch_live):
         """Test viral taxonomy with realm fallback."""
-        retriever = TaxonomyAnnotationRetriever(
-            taxon_ids=[2697049], annotations=TAXONOMY_ANNOTATIONS
-        )
-        result = retriever.fetch_annotations()
+        result = fetch_live([2697049], TAXONOMY_ANNOTATIONS)
 
         annotations = result[2697049]["annotations"]
         assert annotations["root"] == "Viruses"
         assert annotations["domain"] == "Riboviria"
         assert annotations["family"] == "Coronaviridae"
 
-    def test_diverse_batch(self):
+    def test_diverse_batch(self, fetch_live):
         """Test batch retrieval across all domains of life."""
         taxon_ids = [511145, 9606, 2697049, 3702, 559292]
-        retriever = TaxonomyAnnotationRetriever(
-            taxon_ids=taxon_ids, annotations=["domain", "kingdom"]
-        )
-        result = retriever.fetch_annotations()
+        result = fetch_live(taxon_ids, ["domain", "kingdom"])
 
         assert len(result) == 5
         assert result[511145]["annotations"]["domain"] == "Bacteria"
@@ -626,12 +646,10 @@ class TestTaxonomyRetrieverIntegration:
         assert result[3702]["annotations"]["kingdom"] == "Viridiplantae"
         assert result[559292]["annotations"]["kingdom"] == "Fungi"
 
-    def test_root_is_the_top_of_the_lineage(self):
+    def test_root_is_the_top_of_the_lineage(self, fetch_live):
         """Deep unranked clades (fly, B. cereus) do not leak into `root`."""
         taxon_ids = [9606, 7227, 1396, 11676, 10239]
-        result = TaxonomyAnnotationRetriever(
-            taxon_ids=taxon_ids, annotations=["root"]
-        ).fetch_annotations()
+        result = fetch_live(taxon_ids, ["root"])
 
         assert {tid: result[tid]["annotations"]["root"] for tid in taxon_ids} == {
             9606: "cellular organisms",
